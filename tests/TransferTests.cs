@@ -9,7 +9,7 @@ namespace PathGrid.Tests
 {
     // Envolve outro provedor e anota, na ordem, o que a cópia fez com leitores e gravadores.
     // Os ganchos rodam logo antes da chamada de verdade e podem lançar, para um teste falhar num ponto exato.
-    sealed class SpyLocation : ILocation
+    sealed class SpyLocation : ILocation, IIdentityDelete
     {
         readonly ILocation _in;
         readonly object _lock = new object();
@@ -115,6 +115,26 @@ namespace PathGrid.Tests
             if (hook != null) hook();
             _in.DeletePermanent(path, checkpoint, deleted);
         }
+
+        // IIdentityDelete: repassa ao provedor de dentro, com os mesmos ganchos da exclusão comum.
+        static IIdentityDelete Inner(ILocation l)
+        {
+            var same = l as IIdentityDelete;
+            if (same == null) throw new NotSupportedException("o provedor de dentro não apaga conferindo");
+            return same;
+        }
+
+        public string DeletePlace(string dir) { return Inner(_in).DeletePlace(dir); }
+
+        public void DeletePermanent(string path, string place, Action checkpoint, Action<string> deleted)
+        {
+            if (place != null && Inner(_in).DeletePlace(PathUtil.Parent(path)) != place)
+                throw new IOException("O caminho passou a levar a outro lugar; nada foi apagado ali.");
+            DeletePermanent(path, checkpoint, deleted);
+        }
+
+        public bool DeleteIfSame(string path, string id, long size) { return Inner(_in).DeleteIfSame(path, id, size); }
+
         public void RemoveEmptyDir(string path) { _in.RemoveEmptyDir(path); }
         public string FileId(string path) { return _in.FileId(path); }
         public string RealPath(string path) { return _in.RealPath(path); }
@@ -143,8 +163,9 @@ namespace PathGrid.Tests
         public DeviceKind KindOf(string path) { return _in.KindOf(path); }
         public bool IsOnline(string path) { return _in.IsOnline(path); }
 
-        sealed class SpyReader : IReader
+        sealed class SpyReader : IReader, IIdentified
         {
+            public string Id { get { var who = _r as IIdentified; return who == null ? null : who.Id; } }
             readonly SpyLocation _s; readonly IReader _r; readonly string _path;
             readonly ManualResetEventSlim _cancelled = new ManualResetEventSlim(false);
             volatile bool _disposed;

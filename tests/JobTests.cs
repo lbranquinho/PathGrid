@@ -8,7 +8,7 @@ using System.Threading;
 namespace PathGrid.Tests
 {
     // Envolve outro provedor para falhar ou medir em pontos que o MemLocation não alcança.
-    sealed class JobProbe : ILocation
+    sealed class JobProbe : ILocation, IIdentityDelete
     {
         readonly ILocation _in;
         int _freeCalls, _largeOpen, _maxLargeOpen;
@@ -56,7 +56,21 @@ namespace PathGrid.Tests
             return _in.Stat(path);
         }
 
-        public IReader OpenRead(string path, long sizeHint, bool noCache, bool readAhead = false) { return _in.OpenRead(path, sizeHint, noCache, readAhead); }
+        public IReader OpenRead(string path, long sizeHint, bool noCache, bool readAhead = false)
+        {
+            IReader r = _in.OpenRead(path, sizeHint, noCache, readAhead);
+            return SourceIdentityUnknown ? new NoIdReader(r) : r;
+        }
+
+        // Um leitor que não sabe dizer qual arquivo abriu.
+        sealed class NoIdReader : IReader
+        {
+            readonly IReader _r;
+            public NoIdReader(IReader r) { _r = r; }
+            public int Read(Block b) { return _r.Read(b); }
+            public void Cancel() { _r.Cancel(); }
+            public void Dispose() { _r.Dispose(); }
+        }
 
         public IWriter OpenWrite(string finalPath, long sizeHint)
         {
@@ -100,6 +114,33 @@ namespace PathGrid.Tests
                 Action<string, int> after = AfterDeleteItem;
                 if (after != null) after(item, ++n);
             });
+        }
+
+
+        // IIdentityDelete: repassa ao provedor de dentro, com os mesmos ganchos da exclusão comum.
+        static IIdentityDelete Inner(ILocation l)
+        {
+            var same = l as IIdentityDelete;
+            if (same == null) throw new NotSupportedException("o provedor de dentro não apaga conferindo");
+            return same;
+        }
+
+        public string DeletePlace(string dir) { return Inner(_in).DeletePlace(dir); }
+
+        public void DeletePermanent(string path, string place, Action checkpoint, Action<string> deleted)
+        {
+            if (place != null && Inner(_in).DeletePlace(PathUtil.Parent(path)) != place)
+                throw new IOException("O caminho passou a levar a outro lugar; nada foi apagado ali.");
+            DeletePermanent(path, checkpoint, deleted);
+        }
+
+        public bool SourceIdentityUnknown;   // true: o leitor não informa a identidade do arquivo, como certos compartilhamentos de rede
+
+        public bool DeleteIfSame(string path, string id, long size)
+        {
+            Action<string> before = BeforeDelete;
+            if (before != null) before(path);
+            return Inner(_in).DeleteIfSame(path, id, size);
         }
 
         public void RemoveEmptyDir(string path)
@@ -2171,6 +2212,36 @@ namespace PathGrid.Tests
         // ---- pastas esvaziadas ----
         // Outro programa cria um arquivo na pasta de origem depois que os arquivos dela foram movidos: a pasta fica, com
         // o arquivo, e isso não é erro. A remoção nunca é a recursiva.
+        // Mover entre volumes num lugar que não informa a identidade do arquivo: a origem não é apagada pelo caminho (um
+        // substituto poderia estar ali). Fica intacta, o mover vale como cópia com erro, e tentar de novo não a apaga.
+        public static void Move_CrossVolume_SourceIdentityUnknown_SourceStaysAsCopyWithError()
+        {
+            var m = new MemLocation();
+            byte[] d = IoBytes(100, 1);
+            m.AddFile(@"X:\src\a.txt", d, JobTime);
+            m.AddFile(@"X:\src\p\b.txt", d, JobTime);
+            m.AddDir(@"Y:\dst");
+            var src = new JobProbe(m) { SourceIdentityUnknown = true };
+            var deleted = new List<string>();
+            src.BeforeDelete = deleted.Add;
+            Job job = JobRunToEnd(JobMove(src, m, @"Y:\dst", @"X:\src\a.txt", @"X:\src\p"));
+
+            T.True(IoSame(d, m.Read(@"X:\src\a.txt")) && IoSame(d, m.Read(@"X:\src\p\b.txt")), "as origens ficaram intactas");
+            T.True(IoSame(d, m.Read(@"Y:\dst\a.txt")) && IoSame(d, m.Read(@"Y:\dst\p\b.txt")), "as cópias chegaram");
+            T.Eq(0, deleted.Count, "nenhuma exclusão foi tentada na origem: " + string.Join("|", deleted));
+            IList<ItemError> errors = job.PendingErrors;
+            T.Eq(2, errors.Count, "um erro por arquivo");
+            foreach (ItemError e in errors)
+                T.True(e.Message.StartsWith("Copiado, mas não foi possível apagar a origem: ") && e.Message.Contains("não informa a identidade"), "diz por quê: " + e.Message);
+            foreach (JournalEntry e in job.Journal.Entries)
+                T.True(e.Kind != JournalKind.Moved, "no diário é cópia, não mover: " + e.Kind + " " + e.Path);
+
+            job.RetryErrors();
+            JobFinish(JobStart(job));
+            T.True(m.Stat(@"X:\src\a.txt") != null && m.Stat(@"X:\src\p\b.txt") != null, "tentar de novo também não apaga");
+            T.Eq(2, job.PendingErrors.Count, "os erros continuam");
+        }
+
         public static void Move_FileAppearsInEmptiedSourceFolder_FolderAndFileStay()
         {
             var m = new MemLocation();

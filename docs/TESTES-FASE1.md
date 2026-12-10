@@ -416,8 +416,11 @@ só USB 3; o bit 0 dos sinalizadores da consulta V2 é que indica USB 3, e `UsbS
   seleção foi feita; uma troca entre selecionar e confirmar não é percebida.
 - Mover entre discos: a origem só é apagada se ainda for o arquivo que foi lido (mesma identidade, com o tamanho
   copiado). Se outro arquivo foi posto no lugar dela depois da leitura, ele fica, e o item aparece com "Copiado, mas não
-  foi possível apagar a origem: no lugar dela há agora outro arquivo, ou ela mudou depois de copiada." Num sistema de
-  arquivos que não informa identidade, vale o caminho, como antes.
+  foi possível apagar a origem: no lugar dela há agora outro arquivo, ou ela mudou depois de copiada." Num lugar que
+  não informa a identidade do arquivo (certos compartilhamentos de rede), a origem nunca é apagada pelo caminho: fica
+  intacta, o mover vale como cópia e o item aparece com "…este lugar não informa a identidade do arquivo, e sem ela não
+  dá para confirmar que a origem ainda é o arquivo copiado."; tentar de novo dá o mesmo resultado, e apagar a origem
+  fica com o dono. Conferido só com o provedor de teste: falta repetir num compartilhamento de rede de verdade.
   Um link dentro da pasta escolhida (junção, link simbólico) nunca é seguido: sai só o link, e o que ele aponta fica.
 
 ## Resultado

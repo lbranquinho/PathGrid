@@ -85,6 +85,7 @@ namespace PathGrid.Core
         const string TextOldLeft = "Movido, mas o arquivo antigo ficou ao lado com o nome ";
         const string TextSourceLeft = "Copiado, mas não foi possível apagar a origem: ";
         const string TextSourceChanged = "no lugar dela há agora outro arquivo, ou ela mudou depois de copiada.";
+        const string TextSourceUnconfirmed = "este lugar não informa a identidade do arquivo, e sem ela não dá para confirmar que a origem ainda é o arquivo copiado.";
         const string TextPlaceUnknown = "Não foi possível confirmar onde a pasta fica; nada foi apagado.";
         const int DiskFull = unchecked((int)0x80070070), HandleDiskFull = unchecked((int)0x80070027);
         const int NotSameDevice = unchecked((int)0x80070011), DirNotEmpty = unchecked((int)0x80070091);
@@ -293,15 +294,13 @@ namespace PathGrid.Core
         }
 
         // Mover entre volumes: apaga a origem só se ela ainda é o arquivo que foi lido (a mesma identidade, com o tamanho
-        // copiado). Um arquivo posto no lugar dela depois da cópia fica. Sem identidade (o local não informa), vale o caminho.
+        // copiado). Um arquivo posto no lugar dela depois da cópia fica. Sem identidade (o local não a informa, ou não
+        // sabe apagar conferindo), a origem também fica: apagar pelo caminho poderia levar um substituto. O mover vira
+        // então uma cópia com erro, e quem decide o que fazer com a origem é o dono.
         void DeleteSource(string path, string id, long size)
         {
             var same = _spec.Source as IIdentityDelete;
-            if (same == null || id == null)
-            {
-                _spec.Source.DeletePermanent(path);
-                return;
-            }
+            if (same == null || id == null) throw new IOException(TextSourceUnconfirmed);
             if (!same.DeleteIfSame(path, id, size)) throw new IOException(TextSourceChanged);
         }
 
