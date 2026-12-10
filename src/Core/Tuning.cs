@@ -41,6 +41,7 @@ namespace PathGrid.Core
         public const long LogMaxBytes = 2L * 1024 * 1024;   // acima disto o registro vira .old
         public const int InstancePipeReadMs = 2000;    // canal entre processos: prazo para quem ligou mandar a linha inteira
         public const int InstanceSendMs = 5000;        // segundo processo: quanto esperar o primeiro atender (ele pode estar abrindo)
+        public const int ForwardLoopMs = 5000;         // o mesmo endereço repassado ao Explorer e devolvido dentro deste prazo não é repassado de novo
         public const int InstallCloseWaitMs = 15000;   // instalar ou desinstalar: quanto esperar o programa aberto fechar depois do pedido
         public const int SettingsRetryMs = 50;   // settings.json preso por outro programa: espera antes da segunda leitura
         // Lista de arquivos

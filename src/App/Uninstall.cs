@@ -78,7 +78,15 @@ namespace PathGrid.App
                 return 3;
             }
 
-            // a ordem do desenho: padrão do sistema e início automático (quando existirem) saem antes dos arquivos
+            // a ordem do desenho: o padrão do sistema sai antes dos arquivos, ou o Windows ficaria mandando abrir pastas com
+            // um programa que não existe mais. Se não der para desfazer, nada é removido.
+            try { DefaultManager.TurnOff(DefaultPlace.Default()); }
+            catch (Exception ex)
+            {
+                Say("Não foi possível devolver ao Windows a abertura de pastas, e por isso nada foi removido.\n\n" + ex.Message, MessageBoxIcon.Error);
+                RemoveSelfLater();
+                return 5;
+            }
             List<string> left = Installer.Uninstall(place);
             bool settingsGone = keep || Installer.DeleteSettings(Settings.Dir);
 

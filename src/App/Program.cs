@@ -20,7 +20,7 @@ namespace PathGrid.App
                 {
                     string full = System.IO.Path.GetFullPath(a);
                     if (!System.IO.Directory.Exists(full) && System.IO.File.Exists(full)) full = System.IO.Path.GetDirectoryName(full);
-                    return full;
+                    return System.IO.Directory.Exists(full) ? full : null;   // o que não é pasta do disco não vira pasta inicial
                 }
                 catch (Exception) { return null; }
             }
@@ -31,12 +31,15 @@ namespace PathGrid.App
         static int Main(string[] args)
         {
             if (Uninstall.Asked(args)) return Uninstall.Run(args);
+            if (DefaultMode.Asked(args)) return DefaultMode.Run(args);
 #if DEV
             if (!DevDriver.Parse(args)) return 1;
 #endif
 #if !DEV
             // Um processo só: se já há um aberto, ele recebe a pasta pedida e este sai. A versão de desenvolvimento fica
             // de fora, porque os testes abrem várias janelas ao mesmo tempo.
+            foreach (string a in args)
+                if (!string.IsNullOrEmpty(a) && a[0] != '/') { if (DefaultMode.Forwarded(a)) return 0; break; }
             string wanted = Wanted(args);
             var one = new SingleInstance(SingleInstance.DefaultName);
             if (!one.Acquire())
@@ -60,6 +63,9 @@ namespace PathGrid.App
 #endif
 #if !DEV
                 if (wanted != null) form.StartLeft = wanted;
+                // ligado como padrão e o programa mudou de pasta: as chaves passam a apontar para cá
+                try { DefaultManager.Refresh(DefaultPlace.Default(), Application.ExecutablePath); }
+                catch (Exception ex) { Log.Error("Padrão do sistema", ex); }
                 if (one != null)
                 {
                     MainForm target = form;

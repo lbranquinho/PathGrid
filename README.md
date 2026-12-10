@@ -29,6 +29,29 @@ Aplicativos instalados.
 Abrir o PathGrid com ele já aberto não cria outra janela: a que existe vem para a frente. `PathGrid.exe C:\Pasta` faz o
 painel ativo dela ir para a pasta (de um arquivo, para a pasta dele). A versão `dev` não segue essa regra.
 
+## Ser o programa que abre pastas
+
+Por enquanto só pela linha de comando (a chave nas opções ainda não existe):
+
+```
+PathGrid.exe /default:on     liga
+PathGrid.exe /default:off    desliga
+PathGrid.exe /restore        o resgate: o mesmo que desligar
+```
+
+- Grava só em `HKCU\Software\Classes` (abrir de `Folder`, `Directory` e `Drive`, explorar de `Folder`, e o `Win+E`).
+  Antes de gravar guarda o estado anterior em `%APPDATA%\PathGrid\padrao-anterior.json` e um
+  `restaurar-padrao.reg` ao lado, que desfaz tudo com dois cliques mesmo sem o programa.
+- Desligar devolve o registro exatamente ao que era: conferido comparando a exportação de `HKCU\Software\Classes`
+  antes de ligar e depois de desligar (idênticas).
+- Desinstalar desliga antes de apagar os arquivos.
+- Endereços que não são pastas do disco (Lixeira, Rede, `shell:`, `::{GUID}`) são repassados ao Explorer.
+- **Não conferido ao vivo:** o que o Windows faz de fato com essas chaves nesta versão (duplo clique numa pasta da área
+  de trabalho, `Win+E`, "abrir pasta" de outros programas) e se o repasse ao Explorer não volta para o PathGrid. As
+  chaves vêm de relatos da comunidade, não de documento da Microsoft.
+- Limites que não mudam: janelas de Abrir/Salvar dos outros programas, barra de tarefas e programas que chamam o
+  Explorer diretamente.
+
 ## Compilar
 
 Na pasta do projeto, no Prompt de Comando ou no PowerShell:
@@ -59,7 +82,7 @@ As configurações ficam em `%APPDATA%\PathGrid` (`settings.json` e `logs\`). A 
 ## O que ainda não tem
 
 - Segundo plano e repetir como administrador.
-- Opção de ser o gerenciador de arquivos padrão do Windows.
+- A chave de "gerenciador padrão" nas opções (hoje só pela linha de comando).
 - Celulares (MTP).
 - Abas.
 - Miniaturas.
