@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -388,42 +389,53 @@ namespace PathGrid.Core
 
         public static FsWriter Open(string finalPath, bool unbuffered)
         {
-            string temp = TempFor(finalPath);
-            string lp = PathUtil.Long(temp);
             uint flags = Native.FILE_ATTRIBUTE_NORMAL | FsIo.OpenFlags(unbuffered);
-            SafeFileHandle h = Create(lp, flags);
-            if (h.IsInvalid)
+            // O nome do temporário já não é o mesmo para o mesmo destino: quem impede dois gravadores do mesmo arquivo
+            // é esta lista, até o gravador terminar (Commit ou Abort).
+            string key = PathUtil.Long(finalPath);
+            lock (Targets)
+                if (!Targets.Add(key)) throw Native.Error(Native.ERROR_SHARING_VIOLATION, finalPath);
+            try
             {
-                int code = Marshal.GetLastWin32Error();
-                // Sobra oculta ou somente leitura de uma execução interrompida: CREATE_ALWAYS recusa até os atributos saírem.
-                if (code == Native.ERROR_ACCESS_DENIED && ClearStaleAttributes(lp))
+                for (int attempt = 0; attempt < 32; attempt++)
                 {
-                    h = Create(lp, flags);
-                    if (h.IsInvalid) code = Marshal.GetLastWin32Error();
+                    string temp = PathUtil.UniqueTemp(finalPath, Guid.NewGuid().ToString("N"));
+                    SafeFileHandle h = Create(PathUtil.Long(temp), flags);
+                    if (!h.IsInvalid) return new FsWriter(h, finalPath, temp, unbuffered) { _key = key };
+                    int code = Marshal.GetLastWin32Error();
+                    h.Dispose();
+                    // O nome já existe: pode ser um arquivo legítimo ou sobra de uma queda. Nunca o altera; tenta outro nome.
+                    if (code == Native.ERROR_FILE_EXISTS || code == Native.ERROR_ALREADY_EXISTS) continue;
+                    throw Native.Error(code, finalPath);
                 }
-                if (h.IsInvalid) throw Native.Error(code, finalPath);
+                throw new IOException("Não foi possível reservar um nome temporário exclusivo. (" + finalPath + ")");
             }
-            return new FsWriter(h, finalPath, temp, unbuffered);
+            catch
+            {
+                lock (Targets) Targets.Remove(key);
+                throw;
+            }
         }
 
-        // A regra é uma só (PathUtil.TempFor): o fechamento diz ao dono o nome que este gravador abre.
-        static string TempFor(string finalPath) { return PathUtil.TempFor(finalPath); }
+        // Destinos com gravador em andamento neste processo (caminho na forma longa, sem diferenciar maiúsculas).
+        static readonly HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string _key;
 
-        // Compartilha só leitura: enquanto este handle existir, outro gravador do mesmo destino falha ao abrir e ninguém
-        // apaga nem renomeia o temporário; a releitura da conferência continua podendo abrir.
+        void Release()
+        {
+            string key = _key;
+            if (key == null) return;
+            _key = null;
+            lock (Targets) Targets.Remove(key);
+        }
+
+        // Compartilha só leitura: enquanto este handle existir, ninguém de fora grava no temporário, nem o apaga ou
+        // renomeia; a releitura da conferência continua podendo abrir.
         // DELETE é o direito que a troca de nome e a exclusão pelo handle exigem.
         static SafeFileHandle Create(string lp, uint flags)
         {
             return Native.CreateFileW(lp, Native.GENERIC_WRITE | Native.DELETE, Native.FILE_SHARE_READ, IntPtr.Zero,
-                Native.CREATE_ALWAYS, flags, IntPtr.Zero);
-        }
-
-        static bool ClearStaleAttributes(string lp)
-        {
-            const uint blocking = Native.FILE_ATTRIBUTE_READONLY | Native.FILE_ATTRIBUTE_HIDDEN | Native.FILE_ATTRIBUTE_SYSTEM;
-            uint attrs = Native.GetFileAttributesW(lp);
-            if (attrs == Native.INVALID_FILE_ATTRIBUTES || (attrs & Native.FILE_ATTRIBUTE_DIRECTORY) != 0 || (attrs & blocking) == 0) return false;
-            return Native.SetFileAttributesW(lp, Native.FILE_ATTRIBUTE_NORMAL);
+                Native.CREATE_NEW, flags, IntPtr.Zero);
         }
 
         public void Write(Block b)
@@ -488,6 +500,7 @@ namespace PathGrid.Core
             Rename(replaceExisting);
             KeepCreationTime(created);
             _h.Dispose();
+            Release();
         }
 
         public void Abort()
@@ -509,6 +522,7 @@ namespace PathGrid.Core
                 handleFailed = !deleted;
                 _h.Dispose();
             }
+            Release();   // falhe ou não o apagar, este gravador acabou: outro pode gravar o mesmo destino
             if (!deleted) DeleteByPath(handleFailed);
             _finished = true;
         }
@@ -518,6 +532,7 @@ namespace PathGrid.Core
         {
             _closed = true;
             _h.Dispose();
+            Release();   // o temporário fica para o Abort, mas outro gravador já pode abrir o mesmo destino
         }
 
         // Datas e atributos da origem, ainda no nome temporário. Devolve a data de criação aplicada (0 = nenhuma).

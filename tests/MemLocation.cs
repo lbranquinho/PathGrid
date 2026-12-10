@@ -191,6 +191,9 @@ namespace PathGrid.Tests
             }
         }
 
+        // true: cada gravador abre um nome novo, como o gravador de disco; false: o nome antigo, um por destino.
+        public bool UniqueTemps;
+
         public IWriter OpenWrite(string finalPath, long sizeHint)
         {
             lock (_lock)
@@ -201,7 +204,7 @@ namespace PathGrid.Tests
                 string par = PathUtil.Parent(p);
                 if (!_nodes.TryGetValue(par, out parent) || !parent.IsDir) throw new DirectoryNotFoundException(par);
                 if (_nodes.TryGetValue(p, out existing) && existing.IsDir) throw new IOException("é uma pasta: " + p);
-                string temp = p + Tuning.TempSuffix;
+                string temp = UniqueTemps ? PathUtil.UniqueTemp(p, Guid.NewGuid().ToString("N")) : p + Tuning.TempSuffix;
                 if (_openTemps.Contains(temp)) throw new IOException("temporário em uso por outro gravador: " + temp);
                 _openTemps.Add(temp);
                 _nodes[temp] = new Node { Path = temp, Modified = DateTime.UtcNow, Created = DateTime.UtcNow };

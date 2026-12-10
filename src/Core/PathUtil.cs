@@ -6,30 +6,46 @@ namespace PathGrid.Core
     {
         const string LongPrefix = @"\\?\";
 
-        // Um nome provisório curto na mesma pasta, para quando "nome + Tuning.TempSuffix" não cabe. Sai do próprio nome
-        // final: o mesmo destino dá sempre o mesmo nome curto.
+        // Convenção antiga, mantida para reconhecer trabalhos de compatibilidade e testes do provedor em memória.
         public static string ShortTemp(string finalPath)
         {
             return Combine(Parent(finalPath), "~pg" + ShortId(finalPath) + ".tmp");
         }
 
-        // O temporário que o gravador de disco abre para finalPath: o nome com Tuning.TempSuffix, ou ShortTemp quando esse
-        // nome passaria de 255 caracteres (o limite de um nome no Windows). FsWriter usa esta regra.
+        // Convenção antiga. O gravador de disco usa UniqueTemp e nunca abre este nome determinístico.
         public static string TempFor(string finalPath)
         {
             if (Name(finalPath).Length + Tuning.TempSuffix.Length <= 255) return finalPath + Tuning.TempSuffix;
             return ShortTemp(finalPath);
         }
 
-        // Um nome de temporário de cópia deste programa ("x.~pg.tmp" ou "~pgXXXXXXXX.tmp").
+        // Nome exclusivo para o gravador de disco. CREATE_NEW garante que até uma colisão de GUID não trunque um arquivo.
+        internal static string UniqueTemp(string finalPath, string id)
+        {
+            string suffix = ".~pg-" + id + ".tmp";
+            string name = Name(finalPath);
+            if (name.Length + suffix.Length <= 255) return finalPath + suffix;
+            return Combine(Parent(finalPath), "~pg-" + id + ".tmp");
+        }
+
+        // Só reconhece o formato aleatório atual. Nomes determinísticos antigos podem pertencer ao usuário e ficam visíveis.
         public static bool IsTempName(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            if (name.EndsWith(Tuning.TempSuffix, StringComparison.OrdinalIgnoreCase) && name.Length > Tuning.TempSuffix.Length) return true;
-            if (name.Length != 15 || !name.StartsWith("~pg", StringComparison.OrdinalIgnoreCase) || !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return false;
-            for (int i = 3; i < 11; i++)
-                if (!Uri.IsHexDigit(name[i])) return false;
-            return true;
+            int marker = name.LastIndexOf(".~pg-", StringComparison.OrdinalIgnoreCase);
+            if (marker >= 0 && name.Length - marker == 41 && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                bool hex = true;
+                for (int i = marker + 5; i < marker + 37; i++) if (!Uri.IsHexDigit(name[i])) { hex = false; break; }
+                if (hex) return true;
+            }
+            if (name.Length == 40 && name.StartsWith("~pg-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                bool hex = true;
+                for (int i = 4; i < 36; i++) if (!Uri.IsHexDigit(name[i])) { hex = false; break; }
+                if (hex) return true;
+            }
+            return false;
         }
 
         static string ShortId(string finalPath)
@@ -39,7 +55,7 @@ namespace PathGrid.Core
         }
 
         // Nome com que o arquivo antigo fica de lado quando um mover no mesmo volume o substitui: "nome.~pg.old" (n = 1),
-        // "nome.~pg2.old", ... Nenhum gravador abre um nome assim (o temporário de uma cópia é Tuning.TempSuffix), então
+        // "nome.~pg2.old", ... Nenhum gravador abre um nome assim, então
         // um antigo que ficou na pasta não é sobrescrito pela cópia seguinte do mesmo nome; e a lista não o esconde.
         public static string Aside(string finalPath, int n)
         {

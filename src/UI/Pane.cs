@@ -301,7 +301,7 @@ namespace PathGrid.UI
                 loc.List(path, delegate(IList<Item> chunk)
                 {
                     foreach (Item it in chunk)
-                        if (it.Name != null && it.Name.EndsWith(Tuning.TempSuffix, StringComparison.OrdinalIgnoreCase))
+                        if (PathUtil.IsTempName(it.Name))
                             it.Flags |= ItemFlags.Hidden;   // temporário de uma cópia em andamento
                     if (whole) { all.AddRange(chunk); return; }
                     batch.AddRange(chunk);

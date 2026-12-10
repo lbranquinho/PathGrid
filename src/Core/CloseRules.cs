@@ -13,6 +13,7 @@ namespace PathGrid.Core
         public bool Cancelled;        // já cancelado: terminando (apagando o temporário, devolvendo o arquivo posto de lado)
         public string Current;        // o item em andamento, quando se sabe
         public IList<string> Writing = new string[0];   // copiar e mover: caminhos finais com temporário aberto agora
+        public IDictionary<string, string> WritingTemps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public IList<string> TempsLeft = new string[0]; // temporários que o dispositivo não deixou apagar (caminho do temporário)
         public long Purged;           // excluir de vez: itens já apagados
         public bool Replacing;        // mover substituindo: o antigo pode estar posto de lado como <nome>.~pg.old
@@ -57,10 +58,12 @@ namespace PathGrid.Core
             JobProgress p = j.Snapshot();
             OpKind kind = spec.Kind == JobKind.Copy ? OpKind.Copy : spec.Kind == JobKind.Move ? OpKind.Move
                 : spec.Permanent ? OpKind.DeletePermanent : OpKind.Recycle;
+            IDictionary<string, string> writingTemps = j.WritingSnapshot;
+            var writing = new List<string>(writingTemps.Keys);
             return new RunningOp
             {
                 Kind = kind, Title = j.Title, Cancelled = p.State == JobState.Cancelled,
-                Current = p.Incomplete != null ? p.Incomplete[0] : p.CurrentName, Writing = j.Writing, TempsLeft = p.TempsLeft,
+                Current = p.Incomplete != null ? p.Incomplete[0] : p.CurrentName, Writing = writing, WritingTemps = writingTemps, TempsLeft = p.TempsLeft,
                 Purged = p.Purged, Replacing = kind == OpKind.Move && (spec.Policy == ConflictPolicy.Replace || j.HasReplaceDecision)
             };
         }
@@ -222,7 +225,7 @@ namespace PathGrid.Core
                     break;
             }
             var writing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string final in op.Writing) writing.Add(PathUtil.TempFor(final));
+            foreach (string final in op.Writing) writing.Add(TempFor(op, final));
             foreach (string temp in Temps(op))
                 lines.Add("o temporário " + PathUtil.Name(temp) + (writing.Contains(temp) ? " fica em " : " já ficou em ") + PathUtil.Parent(temp)
                     + (writing.Contains(temp) ? "" : " (o dispositivo não deixou apagá-lo)"));
@@ -236,11 +239,17 @@ namespace PathGrid.Core
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string final in op.Writing)
             {
-                string temp = PathUtil.TempFor(final);
+                string temp = TempFor(op, final);
                 if (seen.Add(temp)) temps.Add(temp);
             }
             foreach (string temp in op.TempsLeft) if (seen.Add(temp)) temps.Add(temp);
             return temps;
+        }
+
+        static string TempFor(RunningOp op, string final)
+        {
+            string temp;
+            return op.WritingTemps != null && op.WritingTemps.TryGetValue(final, out temp) ? temp : PathUtil.TempFor(final);
         }
 
         // Para o registro, ao sair assim mesmo: cada operação e cada temporário, com o caminho inteiro.

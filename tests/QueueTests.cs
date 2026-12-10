@@ -48,7 +48,9 @@ namespace PathGrid.Tests
         {
             JobProgress p = j.Snapshot();
             T.Eq(JobState.Finished, p.State, msg);
-            T.Eq(0, p.Errors, msg + ": erros");
+            string errors = "";
+            foreach (ItemError e in j.PendingErrors) errors += " [" + e.Source.Path + ": " + e.Message + "]";
+            T.Eq(0, p.Errors, msg + ": erros" + errors);
         }
 
         // Quantos trabalhos chegaram a estar em Running juntos, e em que ordem cada um entrou em Running pela primeira vez.

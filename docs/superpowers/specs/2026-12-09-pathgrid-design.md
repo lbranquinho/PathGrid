@@ -193,7 +193,7 @@ O usuário pode reordenar, pausar, retomar, cancelar e forçar "iniciar agora me
 - Arquivos pequenos: em paralelo quando origem e destino são SSD; um por vez em HD, pendrive, rede e celular. O tipo do disco é detectado (penalidade de busca e tipo de barramento).
 - Tamanhos de bloco, limite de "grande" e grau de paralelismo são ajuste do construtor, guiado pelas metas da seção 10.
 
-**Gravação segura. [C]** Cada arquivo é gravado com nome temporário terminado em `.tmp` (ex.: `IMG_1566.MOV.~pg.tmp`) e renomeado para o nome final só quando completo (e conferido, se a conferência estiver ligada). Cancelar ou falhar apaga o temporário. Efeito extra: o OneDrive não sincroniza `.tmp`, então não sobe arquivo pela metade (documentado pela Microsoft; o construtor confirma na prática).
+**Gravação segura. [C]** Cada arquivo é gravado com nome temporário exclusivo terminado em `.tmp` (ex.: `IMG_1566.MOV.~pg-<GUID>.tmp`, criado só se o nome não existir; até 10/12/2026 era `IMG_1566.MOV.~pg.tmp`) e renomeado para o nome final só quando completo (e conferido, se a conferência estiver ligada). Cancelar ou falhar apaga o temporário. Efeito extra: o OneDrive não sincroniza `.tmp`, então não sobe arquivo pela metade (documentado pela Microsoft; o construtor confirma na prática).
 
 **Mover. [C]** No mesmo volume é uma troca de nome, instantânea. Entre volumes: copia, confere se ligado, e só então apaga aquele arquivo da origem. As pastas de origem são removidas no fim se ficaram vazias. Falha em um arquivo nunca apaga a origem dele.
 

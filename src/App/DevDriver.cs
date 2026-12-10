@@ -937,7 +937,7 @@ namespace PathGrid.App
 
         // copiapresa:<ms> — copia a seleção esquerda para o painel direito por um destino cuja primeira gravação fica presa
         // <ms> ignorando o cancelamento, como um dispositivo que não responde. Segue sem esperar a cópia.
-        static string _stuckFinal;   // o caminho final do primeiro item da cópia presa (o temporário é PathUtil.TempFor dele)
+        static string _stuckTemp;   // temporário aleatório do primeiro item da cópia presa
 
         static void StuckCopy(string arg, Action next)
         {
@@ -946,7 +946,7 @@ namespace PathGrid.App
             var paths = new List<string>();
             foreach (Item it in _form.LeftPane.Selection) paths.Add(it.Path);
             if (paths.Count == 0) { Fail("copiapresa: nada selecionado à esquerda"); Finish(); return; }
-            _stuckFinal = PathUtil.Combine(_form.RightPane.CurrentPath, PathUtil.Name(paths[0]));
+            _stuckTemp = null;
             Job job = Commands.Start(_form, new JobSpec
             {
                 Kind = JobKind.Copy, Source = _form.LeftPane.Provider, Dest = new StuckLocation(_form.RightPane.Provider, ms),
@@ -970,7 +970,7 @@ namespace PathGrid.App
             var clock = System.Diagnostics.Stopwatch.StartNew();
             _form.FormClosed += delegate
             {
-                string temp = _stuckFinal == null ? null : PathUtil.TempFor(_stuckFinal);
+                string temp = _stuckTemp;
                 Out("fecharpresa: a janela fechou depois de " + clock.ElapsedMilliseconds + " ms; fila ativa=" + CopyQueue.Instance.HasActive
                     + (temp == null ? "" : "; temporário " + temp + (File.Exists(temp) ? " FICOU no disco" : " não está no disco")));
             };
@@ -1084,7 +1084,7 @@ namespace PathGrid.App
             {
                 readonly StuckLocation _o;
                 readonly IWriter _w;
-                public StuckWriter(StuckLocation o, IWriter w) { _o = o; _w = w; }
+                public StuckWriter(StuckLocation o, IWriter w) { _o = o; _w = w; _stuckTemp = w.TempPath; }
                 public string TempPath { get { return _w.TempPath; } }
                 public void Write(Block b)
                 {

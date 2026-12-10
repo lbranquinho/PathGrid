@@ -3067,6 +3067,27 @@ namespace PathGrid.Tests
         }
 
         // No disco de verdade, com uma junção (não pede administrador): pelo renomear (um provedor só) e pela cópia.
+        // Disco de verdade: a pasta de destino ainda não existe (é criada pela cópia), e a origem que sumiu diz que sumiu.
+        public static void Job_RealDisk_CopyFolder_DestDirMissing_AndSourceGone()
+        {
+            string d = T.TempDir();
+            string pasta = Path.Combine(d, "src", "pasta");
+            Directory.CreateDirectory(pasta);
+            File.WriteAllText(Path.Combine(pasta, "x.txt"), "x");
+            FsLocation fs = FsLocation.Instance;
+            try
+            {
+                Job job = JobRunToEnd(JobCopy(fs, fs, Path.Combine(d, "novo", "sub"), pasta));
+                T.Eq(0, job.PendingErrors.Count, "sem erros");
+                T.True(File.Exists(Path.Combine(d, "novo", "sub", "pasta", "x.txt")), "copiado para a pasta criada");
+
+                job = JobRunToEnd(JobCopy(fs, fs, Path.Combine(d, "novo"), Path.Combine(d, "src", "sumiu")));
+                T.Eq(1, job.PendingErrors.Count, "um erro");
+                T.Eq(Scanner.GoneMessage, job.PendingErrors[0].Message, "a mensagem é a da origem que sumiu");
+            }
+            finally { fs.DeletePermanent(d); }
+        }
+
         public static void Job_RealDisk_DestInsideSourceThroughJunction_NothingTouched()
         {
             string d = T.TempDir();

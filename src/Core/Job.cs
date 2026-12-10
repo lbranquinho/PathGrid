@@ -70,6 +70,7 @@ namespace PathGrid.Core
     public sealed class Job
     {
         const string TextInside = "O destino fica dentro da origem.";
+        const string TextRelationUnknown = "Não foi possível confirmar que o destino fica fora da origem; a pasta não foi tocada.";
         const string TextFolderInTheWay = "Já existe uma pasta com o nome deste arquivo.";
         const string TextFileInTheWay = "Já existe um arquivo com o nome desta pasta.";
         const string TextTooBig = "Não cabe no espaço livre do destino.";
@@ -101,7 +102,9 @@ namespace PathGrid.Core
         readonly List<Conflict> _conflicts = new List<Conflict>();
         readonly List<ItemError> _errors = new List<ItemError>();
         readonly List<string> _writing = new List<string>();   // destinos com o temporário aberto agora (ver Writing)
+        readonly Dictionary<string, string> _writingTemps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         readonly List<string> _tempsLeft = new List<string>();  // temporários que nem o Abort conseguiu apagar (ver TempsLeft)
+        readonly Dictionary<string, List<string>> _leftByDest = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);   // os mesmos, por destino
         List<ScanRoot> _work = new List<ScanRoot>();   // raízes à espera da próxima passada
         List<ItemError> _sourcesLeft = new List<ItemError>();   // mover: cópias completas cuja origem falta apagar
         List<ItemError> _dirsLeft = new List<ItemError>();      // mover: pastas da origem que esvaziaram e não saíram
@@ -153,7 +156,7 @@ namespace PathGrid.Core
         // Cada uma com a raiz do trabalho de onde veio.
         readonly List<KeyValuePair<string, string>> _movedDirs = new List<KeyValuePair<string, string>>();    // entre volumes: a pasta vem antes do que há dentro dela
         readonly List<KeyValuePair<string, string>> _mergedDirs = new List<KeyValuePair<string, string>>();   // mesmo volume, com um filho que foi pela cópia: a de dentro vem antes
-        // Por pasta de destino: as identidades dela e das pastas acima dela (ver DestInsideSource).
+        // Por pasta de destino: as identidades dela e das pastas acima dela (ver DestSafetyProblem).
         readonly Dictionary<string, HashSet<string>> _aboveDest = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         // Entradas que saíram da fila e ainda não terminaram, e quantas já saíram: o fim da contagem precisa enxergar
         // também os arquivos que estão a caminho de uma thread de cópia.
@@ -203,12 +206,18 @@ namespace PathGrid.Core
         public IList<Conflict> PendingConflicts { get { lock (_sync) return new List<Conflict>(_conflicts); } }
         public IList<ItemError> PendingErrors { get { lock (_sync) return new List<ItemError>(_errors); } }
 
-        // Os caminhos finais dos arquivos sendo gravados agora: cada um tem um temporário no disco (PathUtil.TempFor) até a
+        // Os caminhos finais dos arquivos sendo gravados agora: cada um tem um temporário no disco (ver WritingSnapshot) até a
         // cópia dele voltar. É o que sobra se o processo morrer neste instante.
         public IList<string> Writing { get { lock (_sync) return new List<string>(_writing); } }
 
-        // Temporários que ficaram no disco porque o dispositivo não deixou apagá-los (sumiu, não responde). Uma cópia que
-        // depois grava o mesmo destino e termina, ou apaga o temporário, tira o caminho daqui.
+        // Pares destino → temporário realmente reservado pelo gravador, na mesma fotografia do estado.
+        public IDictionary<string, string> WritingSnapshot
+        {
+            get { lock (_sync) return new Dictionary<string, string>(_writingTemps, StringComparer.OrdinalIgnoreCase); }
+        }
+
+        // Temporários que ficaram no disco porque o dispositivo não deixou apagá-los (sumiu, não responde). Quando este
+        // trabalho volta a gravar o mesmo destino, apaga antes a sobra que deixou (ClearLeftTemps) e tira o caminho daqui.
         public IList<string> TempsLeft { get { lock (_sync) return new List<string>(_tempsLeft); } }
 
         // Alguma decisão dos detalhes (a esperar a passada, ou na passada atual) substitui o que está no destino.
@@ -232,7 +241,50 @@ namespace PathGrid.Core
             lock (_sync)
             {
                 _tempsLeft.Remove(temp);
-                if (left) _tempsLeft.Add(temp);
+                foreach (List<string> list in _leftByDest.Values) list.Remove(temp);
+                if (!left) return;
+                _tempsLeft.Add(temp);
+                foreach (KeyValuePair<string, string> w in _writingTemps)
+                    if (string.Equals(w.Value, temp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        List<string> list;
+                        if (!_leftByDest.TryGetValue(w.Key, out list)) _leftByDest[w.Key] = list = new List<string>();
+                        list.Add(temp);
+                        break;
+                    }
+            }
+        }
+
+        // Antes de gravar de novo o mesmo destino: apaga os temporários que este trabalho deixou nele quando o
+        // dispositivo sumiu. Cada tentativa abre um nome novo, e sem isto um pen drive instável juntaria uma sobra por
+        // tentativa. Só toca em nomes que este trabalho criou; o que não sair continua no aviso.
+        void ClearLeftTemps(string dest)
+        {
+            List<string> temps;
+            lock (_sync)
+            {
+                List<string> list;
+                if (!_leftByDest.TryGetValue(dest, out list) || list.Count == 0) return;
+                temps = new List<string>(list);
+            }
+            try
+            {
+                if (_spec.Dest.Stat(PathUtil.Parent(dest)) == null) return;   // a pasta não responde: não dá para saber
+                foreach (string temp in temps)
+                {
+                    _spec.Dest.DeletePermanent(temp);
+                    OnTemp(temp, false);
+                }
+            }
+            catch (Exception) { }   // a cópia segue; a sobra continua avisada
+        }
+
+        void OnWriting(string finalPath, string tempPath)
+        {
+            lock (_sync)
+            {
+                if (!_writing.Contains(finalPath)) _writing.Add(finalPath);
+                _writingTemps[finalPath] = tempPath;
             }
         }
 
@@ -873,7 +925,7 @@ namespace PathGrid.Core
                 _freeKnown = _free >= 0;
 
                 scanner = new Scanner(_spec.Source, toScan, _gate, _ct, Attempt, CountFinished);
-                scanner.RejectRoot = delegate(ScanRoot root) { return DestInsideById(root) ? TextInside : null; };
+                scanner.RejectRoot = delegate(ScanRoot root) { return DestSafetyProblem(root); };
                 _scanner = scanner;
                 scanner.Start();
                 ScanEntry e;
@@ -1000,9 +1052,11 @@ namespace PathGrid.Core
         // unidade criada com subst ou mapeada que aponta para dentro da origem), pela identidade: a da origem comparada com
         // a da pasta de destino e a de cada pasta acima dela. "Acima" pelo caminho pedido e também pelo caminho de verdade:
         // a raiz de uma unidade criada com subst não tem pasta acima, e a pasta para onde ela aponta tem.
-        bool DestInsideSource(ScanRoot root)
+        string DestSafetyProblem(ScanRoot root)
         {
-            return DestInsideByText(root) || DestInsideById(root);
+            if (DestInsideByText(root)) return TextInside;
+            if (root.FileOnly) return null;
+            lock (_aboveDest) return DestInsideByIdLocked(root);
         }
 
         bool DestInsideByText(ScanRoot root)
@@ -1010,23 +1064,21 @@ namespace PathGrid.Core
             return SameLocation && PathUtil.IsSameOrInside(root.DestPath, root.SourcePath) && !SamePath(root.DestPath, root.SourcePath);
         }
 
-        // A parte que abre a origem: na cópia só é chamada pelo Scanner, para as raízes que são pastas (só uma pasta pode
-        // conter o destino), assim milhares de arquivos selecionados não são abertos um a um antes do primeiro byte.
-        bool DestInsideById(ScanRoot root)
-        {
-            lock (_aboveDest) return DestInsideByIdLocked(root);
-        }
-
-        bool DestInsideByIdLocked(ScanRoot root)
+        // Só permite copiar uma pasta quando a identidade ou os caminhos finais provam que o destino fica fora dela.
+        // Num lugar que não informa nem identidade nem caminho final, a pasta não é copiada (crescimento sem fim).
+        // Na cópia só é chamado pelo Scanner, para as raízes que são pastas: milhares de arquivos selecionados não são
+        // abertos um a um antes do primeiro byte.
+        string DestInsideByIdLocked(ScanRoot root)
         {
             string destDir = PathUtil.Parent(root.DestPath);
             HashSet<string> above;
-            if (!_aboveDest.TryGetValue(destDir, out above))
+            bool complete = _aboveDest.TryGetValue(destDir, out above);
+            if (!complete)
             {
                 above = new HashSet<string>(StringComparer.Ordinal);
                 // Uma resposta null pode ser só o dispositivo fora do ar naquele instante: com alguma, o conjunto vale para
                 // esta raiz e não é guardado, e a próxima raiz pergunta de novo.
-                bool complete = true;
+                complete = true;
                 string asked = null, real = null;   // a primeira pasta do caminho que existe, e o caminho de verdade dela
                 for (string p = destDir; p != ""; p = PathUtil.Parent(p))
                 {
@@ -1053,9 +1105,36 @@ namespace PathGrid.Core
                     }
                 if (complete) _aboveDest[destDir] = above;
             }
-            if (above.Count == 0) return false;
             string source = _spec.Source.FileId(root.SourcePath);
-            return source != null && above.Contains(source);
+            if (source != null && above.Contains(source)) return TextInside;
+            if (complete && source != null) return null;
+            // Provedores diferentes (celular e disco, por exemplo): só a identidade poderia ligar um ao outro.
+            if (!SameLocation) return null;
+
+            // Sem identidade completa: os caminhos de verdade decidem. A pasta de destino pode ainda não existir; a
+            // primeira que existe acima dela responde por ela (o que falta criar fica dentro dessa). Se nenhuma existe,
+            // o destino não está dentro de uma origem que existe. Dispositivo que não responde agora segue adiante: o
+            // percurso e a gravação esperam por ele ou dizem o que houve.
+            string anchor = null;
+            try
+            {
+                for (string p = destDir; p != "" && anchor == null; p = PathUtil.Parent(p))
+                    if (_spec.Dest.Stat(p) != null) anchor = p;
+            }
+            catch (Exception) { return null; }
+            if (anchor == null) return null;
+            string sourceReal = _spec.Source.RealPath(root.SourcePath);
+            string destReal = _spec.Dest.RealPath(anchor);
+            if (sourceReal != null && destReal != null)
+                return PathUtil.IsSameOrInside(destReal, sourceReal) ? TextInside : null;
+            // Nada provado. Bloqueia só o caso que pode crescer sem fim: a origem é uma pasta que está lá. Origem que
+            // sumiu ou que é arquivo segue adiante, e o percurso diz o que houve com ela.
+            try
+            {
+                Item item = _spec.Source.Stat(root.SourcePath);
+                return item != null && item.IsDir ? TextRelationUnknown : null;
+            }
+            catch (Exception) { return null; }
         }
 
         // As raízes sem as repetidas e sem as que estão dentro de outra raiz do mesmo trabalho: essas vão com ela.
@@ -1321,11 +1400,11 @@ namespace PathGrid.Core
             // até se saber se a origem saiu mesmo.
             Journal made = move ? new Journal(null, _spec.Dest) : _journal;
             long written;
-            lock (_sync) _writing.Add(dest);
+            ClearLeftTemps(dest);
             try
             {
                 written = Transfer.CopyFile(_spec.Source, source, _spec.Dest, dest, decision == Decision.Replace, _spec.Verify, move,
-                    _gate, _ct, onBytes, made, _readAhead, OnTemp);
+                    _gate, _ct, onBytes, made, _readAhead, OnTemp, OnWriting);
             }
             catch
             {
@@ -1336,7 +1415,11 @@ namespace PathGrid.Core
             finally
             {
                 // CopyFile voltou: o temporário já virou o nome final, ou o gravador já tentou apagá-lo.
-                lock (_sync) _writing.Remove(dest);
+                lock (_sync)
+                {
+                    _writing.Remove(dest);
+                    _writingTemps.Remove(dest);
+                }
             }
             Interlocked.Increment(ref _copied);
             Interlocked.Add(ref _free, -written);
@@ -1556,7 +1639,8 @@ namespace PathGrid.Core
             foreach (ScanRoot root in near)
             {
                 Checkpoint();
-                if (DestInsideSource(root)) AddError(root.Placeholder(), root.DestPath, TextInside, false, TopOf(root), root.FileOnly);
+                string safety = DestSafetyProblem(root);
+                if (safety != null) AddError(root.Placeholder(), root.DestPath, safety, false, TopOf(root), root.FileOnly);
                 else
                 {
                     int before = toCopy.Count;

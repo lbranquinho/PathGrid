@@ -396,7 +396,7 @@ namespace PathGrid.UI
                     {
                         foreach (Item it in chunk)
                         {
-                            if (!it.IsDir || it.Name.EndsWith(Tuning.TempSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!it.IsDir || PathUtil.IsTempName(it.Name)) continue;
                             if (!hidden && (it.Flags & (ItemFlags.Hidden | ItemFlags.System)) != 0) continue;
                             names.Add(it.Name);
                         }

@@ -9,7 +9,7 @@ namespace PathGrid.Tests
     // Fechar a janela com trabalho em andamento: o que segura o fechamento, os textos e o que fica para trás.
     public static partial class Cases
     {
-        // O nome do temporário que a pergunta mostra é o que o gravador de disco abre de verdade, também no nome longo.
+        // O gravador de disco reserva um nome temporário aleatório na pasta do destino.
         public static void Close_TempFor_MatchesDiskWriter()
         {
             string dir = T.TempDir();
@@ -18,8 +18,8 @@ namespace PathGrid.Tests
                 string final = Path.Combine(dir, name);
                 using (IWriter w = FsLocation.Instance.OpenWrite(final, 10))
                 {
-                    T.Eq(w.TempPath, PathUtil.TempFor(final), "temporário de " + name.Length + " caracteres");
                     T.True(PathUtil.IsTempName(PathUtil.Name(w.TempPath)), "nome de temporário reconhecido");
+                    T.Eq(dir, PathUtil.Parent(w.TempPath), "temporário de " + name.Length + " caracteres na mesma pasta");
                     w.Abort();
                 }
             }
@@ -27,8 +27,10 @@ namespace PathGrid.Tests
 
         public static void Close_IsTempName_OnlyOwnTemporaries()
         {
-            T.True(PathUtil.IsTempName("foto.jpg.~pg.tmp"), "sufixo");
-            T.True(PathUtil.IsTempName("~pg0A1B2C3D.tmp"), "nome curto");
+            T.True(!PathUtil.IsTempName("foto.jpg.~pg.tmp"), "sufixo antigo pode ser arquivo legítimo");
+            T.True(!PathUtil.IsTempName("~pg0A1B2C3D.tmp"), "nome curto antigo pode ser arquivo legítimo");
+            T.True(PathUtil.IsTempName("foto.jpg.~pg-0123456789abcdef0123456789abcdef.tmp"), "sufixo GUID");
+            T.True(PathUtil.IsTempName("~pg-0123456789abcdef0123456789abcdef.tmp"), "nome curto com GUID");
             T.True(!PathUtil.IsTempName(".~pg.tmp"), "só o sufixo");
             T.True(!PathUtil.IsTempName("foto.tmp"), "outro .tmp");
             T.True(!PathUtil.IsTempName("~pgXYZ12345.tmp"), "nome curto com letras que não são hexadecimais");
@@ -392,6 +394,39 @@ namespace PathGrid.Tests
             QuFinished(j, "terminou");
             T.Eq(0, j.TempsLeft.Count, "a nova tentativa tirou o aviso");
             T.True(m.Stat(CloTemp) == null && m.Stat(@"F:\dst\a.bin") != null, "o temporário virou o arquivo");
+        }
+
+        // Com nome de temporário novo a cada gravação (o gravador de disco): a nova tentativa do mesmo trabalho apaga a
+        // sobra que ele deixou, em vez de juntar uma por tentativa.
+        public static void Close_DeadDevice_UniqueTemp_RetryRemovesLeftover()
+        {
+            MemLocation m = QuMem();
+            m.UniqueTemps = true;
+            var q = new CopyQueue();
+            m.AddFile(@"C:\src\a.bin", IoBytes(1000, 3), QuTime);
+            m.AddDir(@"F:\dst");
+            Job j = q.Enqueue(new JobSpec { Kind = JobKind.Copy, Source = m, Dest = m, SourcePaths = new List<string> { @"C:\src\a.bin" }, DestDir = @"F:\dst" });
+            string left;
+            try
+            {
+                QuUntil(() => j.Writing.Count == 1, "a gravação começou");
+                m.SetOffline(@"F:\", true);
+                m.WriteGate.Set();
+                QuUntil(() => QuState(j) == JobState.WaitingDevice, "esperando o dispositivo");
+                T.Eq(1, j.TempsLeft.Count, "um temporário ficou");
+                left = j.TempsLeft[0];
+                T.True(PathUtil.IsTempName(PathUtil.Name(left)), "com o nome novo: " + left);
+            }
+            finally { m.SetOffline(@"F:\", false); m.WriteGate.Set(); }
+            QuUntil(() => QuState(j) == JobState.Finished, "o dispositivo voltou e a cópia terminou");
+            QuDrain(q, m);
+            QuFinished(j, "terminou");
+            T.Eq(0, j.TempsLeft.Count, "a nova tentativa tirou o aviso");
+            T.True(m.Stat(left) == null, "a sobra da primeira tentativa foi apagada");
+            T.True(m.Stat(@"F:\dst\a.bin") != null, "o arquivo chegou");
+            int inDst = 0;
+            m.List(@"F:\dst", delegate(IList<Item> chunk) { inDst += chunk.Count; }, System.Threading.CancellationToken.None);
+            T.Eq(1, inDst, "só o arquivo final na pasta");
         }
 
         // A regra do gravador de disco: "não encontrado" só é "apagado" quando não houve handle a tentar.

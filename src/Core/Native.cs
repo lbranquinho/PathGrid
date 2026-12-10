@@ -11,6 +11,7 @@ namespace PathGrid.Core
     {
         // ---- códigos e constantes ----
         public const int ERROR_FILE_NOT_FOUND = 2;
+        public const int ERROR_FILE_EXISTS = 80;
         public const int ERROR_PATH_NOT_FOUND = 3;
         public const int ERROR_ACCESS_DENIED = 5;
         public const int ERROR_INVALID_FUNCTION = 1;
@@ -138,12 +139,14 @@ namespace PathGrid.Core
         public const uint FILE_SHARE_READ = 1;
         public const uint FILE_SHARE_WRITE = 2;
         public const uint FILE_SHARE_DELETE = 4;
+        public const uint CREATE_NEW = 1;
         public const uint CREATE_ALWAYS = 2;
         public const uint OPEN_EXISTING = 3;
         public const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
         public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;   // permite abrir uma pasta
         public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000; // abre o link, não o alvo
         public const uint FILE_READ_ATTRIBUTES = 0x80;
+        public const uint FILE_LIST_DIRECTORY = 0x1;                 // entra na conta de compartilhamento, ao contrário de FILE_READ_ATTRIBUTES
         public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
 
         // classes de SetFileInformationByHandle / GetFileInformationByHandleEx

@@ -90,7 +90,74 @@ namespace PathGrid.Core
             if (PathUtil.Parent(path) == "") throw new IOException("Não é possível apagar a raiz de uma unidade. (" + path + ")");
             uint attrs, tag;
             if (!ReadNow(path, out attrs, out tag)) return;
-            DeleteEntry(path, attrs, tag, checkpoint, deleted);
+            // Um arquivo só sai numa chamada única, sem pausa no meio: não há o que prender.
+            if ((attrs & Native.FILE_ATTRIBUTE_DIRECTORY) == 0 || tag != 0)
+            {
+                DeleteEntry(path, attrs, tag, checkpoint, deleted);
+                return;
+            }
+            // Uma pasta pode levar tempo e ser pausada. Enquanto isso, o caminho até ela precisa continuar levando ao
+            // mesmo lugar: as pastas acima ficam abertas sem FILE_SHARE_DELETE (ninguém as renomeia nem apaga), e a
+            // pasta de verdade onde o item está é conferida de novo, de tempos em tempos e depois de cada pausa. Isso
+            // pega o que um handle não segura: junção redirecionada no lugar, unidade de subst ou de rede trocada.
+            string parent = PathUtil.Parent(path);
+            string place = PlaceOf(parent);
+            if (place == null) throw new IOException(TextPlaceUnknown + " (" + parent + ")");
+            List<SafeFileHandle> ancestors = HoldAncestors(path);
+            try
+            {
+                int last = Environment.TickCount;
+                Action safeCheckpoint = delegate
+                {
+                    if (checkpoint != null) checkpoint();
+                    if (unchecked(Environment.TickCount - last) < Tuning.PlaceRecheckMs) return;
+                    SamePlace(parent, place);
+                    last = Environment.TickCount;
+                };
+                SamePlace(parent, place);   // depois de prender: nada mudou entre olhar e prender
+                if (ReadNow(path, out attrs, out tag)) DeleteEntry(path, attrs, tag, safeCheckpoint, deleted);
+            }
+            finally
+            {
+                for (int i = ancestors.Count - 1; i >= 0; i--) ancestors[i].Dispose();
+            }
+        }
+
+        const string TextPlaceUnknown = "Não foi possível confirmar onde a pasta fica; nada foi apagado.";
+        const string TextPlaceChanged = "O caminho passou a levar a outro lugar durante a exclusão; nada mais foi apagado.";
+
+        // Onde a pasta fica de verdade, seguindo junções e unidades: a identidade dela e, no sistema de arquivos que
+        // não informa identidade, o caminho final. null: não deu para saber.
+        string PlaceOf(string dir)
+        {
+            string id = FileId(dir);
+            if (id != null) return "id:" + id;
+            string real = RealPath(dir);
+            return real == null ? null : "path:" + real.ToUpperInvariant();
+        }
+
+        void SamePlace(string dir, string place)
+        {
+            string now = PlaceOf(dir);
+            if (now == null) throw new IOException(TextPlaceUnknown.Replace("nada foi", "nada mais foi") + " (" + dir + ")");
+            if (!string.Equals(now, place, StringComparison.Ordinal)) throw new IOException(TextPlaceChanged + " (" + dir + ")");
+        }
+
+        // As pastas acima do item, abertas até o fim. Com direito de listar e sem FILE_SHARE_DELETE, o Windows recusa
+        // renomear ou apagar cada uma delas (um handle só de atributos não entra nessa conta). A que não deixar abrir
+        // assim fica só conferida por SamePlace.
+        static List<SafeFileHandle> HoldAncestors(string path)
+        {
+            var handles = new List<SafeFileHandle>();
+            for (string p = PathUtil.Parent(path); p != ""; p = PathUtil.Parent(p))
+            {
+                SafeFileHandle h = Native.CreateFileW(LP(p), Native.FILE_LIST_DIRECTORY | Native.FILE_READ_ATTRIBUTES,
+                    Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING,
+                    Native.FILE_FLAG_BACKUP_SEMANTICS | Native.FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+                if (h.IsInvalid) h.Dispose();
+                else handles.Add(h);
+            }
+            return handles;
         }
 
         // Atributos e marca de reparse lidos agora. false: o item não existe mais.

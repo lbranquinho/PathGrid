@@ -346,6 +346,8 @@ A M6 pede menos de 0,5 s com disco frio: hoje, mesmo a quente, leva quase três 
 
 ### M7: memória
 
+**Critério.** O desenho fixa os limites (50 MB em repouso, 100 MB com duas pastas de 100.000 itens) sem dizer qual medida vale. O critério adotado aqui é a **memória privada** do processo; o conjunto de trabalho é registrado ao lado, porque é o número que o Gerenciador de Tarefas mostra. Por esse critério a M7 está **atingida** (84,9 a 85,7 MB com duas pastas de 100.000 itens); pelo conjunto de trabalho (111 a 112 MB) não estaria.
+
 `Get-Process` (memória privada, `PrivateMemorySize64`, e conjunto de trabalho, `WorkingSet64`), no mesmo processo da versão de desenvolvimento, com o vigia da M2 ligado.
 
 | Situação | Memória privada | Conjunto de trabalho |

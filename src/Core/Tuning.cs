@@ -27,7 +27,10 @@ namespace PathGrid.Core
         public const int ListChunk = 512;
         public const int RecycleBatch = 200;
         public const int RecycleScanMarginSeconds = 2;   // folga de relógio ao procurar na Lixeira o que acabou de ser enviado
+        // Convenção antiga de temporário ("nome.~pg.tmp"). O gravador de disco usa nomes com GUID (PathUtil.UniqueTemp).
         public const string TempSuffix = ".~pg.tmp";
+        // Excluir de vez uma pasta: de quanto em quanto tempo se confere que o caminho ainda leva ao mesmo lugar.
+        public const int PlaceRecheckMs = 100;
         // O arquivo antigo posto de lado ao mover substituindo no mesmo volume. Nunca o nome de um temporário de cópia, e
         // não mais longo que TempSuffix.
         public const string AsideSuffix = ".~pg.old";

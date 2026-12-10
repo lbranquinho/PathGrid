@@ -192,8 +192,8 @@ namespace PathGrid.Tests
             string f = Path.Combine(d, "a.bin");
             using (IWriter w = FsLocation.Instance.OpenWrite(f, 5))
             {
-                T.Eq(f + Tuning.TempSuffix, w.TempPath, "TempPath");
-                T.True(w.TempPath.EndsWith(Tuning.TempSuffix), "termina com o sufixo");
+                T.True(PathUtil.IsTempName(PathUtil.Name(w.TempPath)), "nome temporário exclusivo reconhecido");
+                T.Eq(d, PathUtil.Parent(w.TempPath), "temporário na mesma pasta");
                 IoPut(w, new byte[] { 1, 2, 3, 4, 5 });
                 w.Close(false);
                 T.True(FsLocation.Instance.Stat(f) == null, "final ainda não existe");
@@ -496,15 +496,14 @@ namespace PathGrid.Tests
             try
             {
                 byte[] data = IoBytes(3000, 5);
-                // 250 + sufixo passa de 255: o temporário ganha nome curto na mesma pasta
+                // Nome final longo: o temporário aleatório usa a forma curta na mesma pasta.
                 string f = Path.Combine(d, new string('n', 246) + ".bin");
                 using (IWriter w = FsLocation.Instance.OpenWrite(f, data.Length))
                 {
                     string temp = PathUtil.Name(w.TempPath);
                     T.Eq(d, PathUtil.Parent(w.TempPath), "mesma pasta");
-                    T.Eq(15, temp.Length, "~pg + 8 dígitos + .tmp");
-                    T.True(temp.StartsWith("~pg") && temp.EndsWith(".tmp"), "formato do nome curto: " + temp);
-                    foreach (char ch in temp.Substring(3, 8)) T.True(Uri.IsHexDigit(ch), "dígito hexadecimal: " + temp);
+                    T.Eq(40, temp.Length, "~pg- + GUID + .tmp");
+                    T.True(PathUtil.IsTempName(temp), "formato aleatório do nome curto: " + temp);
                     IoPut(w, data);
                     w.Close(false);
                     T.True(FsLocation.Instance.Stat(w.TempPath) != null, "temporário curto existe");
@@ -513,17 +512,17 @@ namespace PathGrid.Tests
                 }
                 T.True(IoSame(data, IoReadAll(f, data.Length, false)), "conteúdo no nome de 250 caracteres");
 
-                // o mesmo destino dá sempre o mesmo temporário (um segundo gravador esbarra nele)
+                // cada gravação recebe um nome exclusivo, sem colisão com sobra anterior
                 string t1, t2;
                 using (IWriter w = FsLocation.Instance.OpenWrite(f, 1)) { t1 = w.TempPath; w.Abort(); }
                 using (IWriter w = FsLocation.Instance.OpenWrite(Path.Combine(d, new string('N', 246) + ".BIN"), 1)) { t2 = w.TempPath; w.Abort(); }
-                T.Eq(t1, t2, "temporário curto estável, sem diferenciar maiúsculas");
+                T.True(!string.Equals(t1, t2, StringComparison.OrdinalIgnoreCase), "temporários aleatórios distintos");
 
-                // limite: 247 + sufixo = 255 ainda usa o nome normal; 248 já não cabe
+                // Os dois formatos de temporário respeitam o limite de 255 caracteres por nome.
                 string ok = Path.Combine(d, new string('k', 243) + ".bin");
                 using (IWriter w = FsLocation.Instance.OpenWrite(ok, data.Length))
                 {
-                    T.Eq(ok + Tuning.TempSuffix, w.TempPath, "247 caracteres: nome normal");
+                    T.True(PathUtil.Name(w.TempPath).Length <= 255, "temporário dentro do limite do Windows");
                     IoPut(w, data);
                     w.Commit(IoSource(ItemFlags.None), false);
                 }
@@ -531,7 +530,7 @@ namespace PathGrid.Tests
                 string over = Path.Combine(d, new string('o', 244) + ".bin");
                 using (IWriter w = FsLocation.Instance.OpenWrite(over, data.Length))
                 {
-                    T.Eq(15, PathUtil.Name(w.TempPath).Length, "248 caracteres: nome curto");
+                    T.Eq(40, PathUtil.Name(w.TempPath).Length, "nome curto com GUID");
                     IoPut(w, data);
                     w.Commit(IoSource(ItemFlags.None), false);
                 }
@@ -585,8 +584,8 @@ namespace PathGrid.Tests
             T.Throws<DirectoryNotFoundException>(() => FsLocation.Instance.OpenWrite(Path.Combine(d, @"nao\existe.bin"), 1), "pasta inexistente");
         }
 
-        // Sobra de uma execução que caiu no meio: o novo gravador passa por cima, mesmo se ela ficou oculta e somente leitura.
-        public static void Io_StaleTemp_Overwritten()
+        // Sobra com o nome antigo: a cópia usa um nome exclusivo sem alterar o conteúdo já existente.
+        public static void Io_StaleTemp_Preserved()
         {
             string d = T.TempDir();
             try
@@ -597,6 +596,7 @@ namespace PathGrid.Tests
                 byte[] data = IoBytes(100, 2);
                 IoWriteFile(f, data, data.Length, IoSource(ItemFlags.None), false);
                 T.True(IoSame(data, File.ReadAllBytes(f)), "sem restos do temporário velho");
+                T.True(IoSame(IoBytes(9000, 1), File.ReadAllBytes(stale)), "o temporário preexistente não é truncado");
 
                 string g = Path.Combine(d, "b.bin");
                 stale = g + Tuning.TempSuffix;
@@ -604,8 +604,10 @@ namespace PathGrid.Tests
                 File.SetAttributes(stale, FileAttributes.ReadOnly | FileAttributes.Hidden);
                 IoWriteFile(g, data, data.Length, IoSource(ItemFlags.None), false);
                 T.True(IoSame(data, File.ReadAllBytes(g)), "temporário velho oculto e somente leitura");
+                T.True(IoSame(IoBytes(9000, 1), File.ReadAllBytes(stale)), "o temporário oculto preexistente é preservado");
+                T.True((File.GetAttributes(stale) & (FileAttributes.ReadOnly | FileAttributes.Hidden)) == (FileAttributes.ReadOnly | FileAttributes.Hidden), "atributos do temporário velho são preservados");
                 T.Eq(ItemFlags.None, FsLocation.Instance.Stat(g).Flags, "atributos do velho não passam para o novo");
-                T.Eq(2, FsListAll(d).Count, "sem temporário");
+                T.Eq(4, FsListAll(d).Count, "temporários antigos permanecem junto dos arquivos novos");
             }
             finally { FsLocation.Instance.DeletePermanent(d); }
         }

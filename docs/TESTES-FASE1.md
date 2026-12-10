@@ -221,7 +221,7 @@ Conferido pelo condutor de teste (2026-12-10): 2.000 arquivos de 1 MB copiados c
 "437 de 2.000", velocidade e tempo; foto final com a linha compacta "Concluído: 2.000 copiados · 1,1 GB/s · 2 s") sem
 nenhuma linha `ui-stall`; seis trabalhos juntos nos dois temas (concluído com conflito, concluído limpo, pausado, dois
 copiando e um "Na fila (espera E:\)"); `fechar:` mostrou a pergunta, cancelou tudo e a janela fechou sozinha sem
-deixar `.~pg.tmp`.
+deixar temporário `.~pg-<GUID>.tmp`.
 
 1. [ ] **Sem trabalhos.** Esperado: não há faixa da fila; os painéis ocupam a janela toda.
 2. [ ] **Trabalho instantâneo.** Renomeie um arquivo ou mova outro na mesma unidade. Esperado: a fila não pisca.
@@ -249,7 +249,7 @@ deixar `.~pg.tmp`.
     `Continuar copiando` (padrão, com `Enter`) mantém a janela; `Cancelar cópias e sair` mostra o cursor de espera e,
     na linha de estado, "Fechando: esperando 1 operação terminar: ... (cancelando)"; a linha da fila diz "Cancelando…"
     (sem o X) até a cópia parar; a janela continua respondendo e fecha sozinha quando a cópia parar, sem deixar
-    `.~pg.tmp`. Enquanto espera, `F5`, `Shift+F5`, `Shift+F6`, `F2`, `F7`, `Del`, `Shift+Del`, `Ctrl+Z`, `Alt+Enter`, o
+    temporário aleatório. Enquanto espera, `F5`, `Shift+F5`, `Shift+F6`, `F2`, `F7`, `Del`, `Shift+Del`, `Ctrl+Z`, `Alt+Enter`, o
     botão direito e `Substituir`/`Tentar de novo` nos detalhes não começam nada nem abrem diálogo ("A janela está
     fechando: nenhuma operação nova começa."). Com uma exclusão definitiva, um desfazer ou um renomear no meio, os botões
     são `Cancelar e sair`/`Continuar`; na exclusão definitiva a pergunta diz "o que já foi apagado não volta" e quantos
@@ -269,7 +269,7 @@ deixar `.~pg.tmp`.
 14. [ ] **Desligar o Windows com uma cópia para pen drive lento.** Comece uma cópia de alguns GB para um pen drive
     lento e mande desligar o Windows. Esperado: a tela de encerramento do Windows mostra o PathGrid com "Terminando
     de cancelar cópias"; a cópia é cancelada; quando parar, a janela fecha e o Windows segue sozinho; não fica
-    `.~pg.tmp` no pen drive. Escolhendo `Desligar assim mesmo` na tela do Windows antes disso: o registro diz "o Windows
+    temporário `.~pg-<GUID>.tmp` no pen drive. Escolhendo `Desligar assim mesmo` na tela do Windows antes disso: o registro diz "o Windows
     encerrou a sessão: saiu com a operação no meio: ..." e o temporário deixado. Escolhendo `Cancelar`: a janela fica
     aberta com "O Windows não encerrou. O que estava em andamento foi cancelado; o que já tinha terminado ficou."
     Conferido só dentro do processo, com o condutor (`/do=sessao:espera|cancela|forcada`); a tela do Windows e o
@@ -325,10 +325,11 @@ medida em pen drive.
 5. [ ] **Link simbólico de arquivo.** Num prompt elevado (ou com o Modo de Desenvolvedor), crie
    `mklink link.txt alvo.txt` e copie `link.txt`. Esperado: o destino recebe um arquivo comum com o conteúdo do alvo.
 6. [ ] **Temporário órfão.** Comece a copiar um arquivo de alguns GB e encerre o programa pelo Gerenciador de Tarefas.
-   Esperado: no destino fica `<nome>.~pg.tmp` com atributos normais: o Explorer o mostra, mas a lista do PathGrid
-   o esconde (aparece com `Ctrl+H`, que mostra os itens ocultos e de sistema). Para tirar: apague o `.~pg.tmp` pelo
-   Explorer ou pelo PathGrid com `Ctrl+H` ligado; ou copie de novo o mesmo arquivo para o mesmo lugar: a nova
-   cópia grava no mesmo nome temporário, por cima do órfão, e no fim ele vira o arquivo final.
+   Esperado: no destino fica um temporário com atributos normais (por exemplo, `<nome>.~pg-<GUID>.tmp`; versões antigas
+   deixavam `<nome>.~pg.tmp`); o Explorer o mostra, mas a lista do PathGrid esconde o formato atual (aparece com `Ctrl+H`, que mostra
+   os itens ocultos e de sistema). Para tirar, apague o temporário pelo Explorer ou pelo PathGrid com `Ctrl+H` ligado.
+   Se copiar o mesmo arquivo novamente, a cópia usa outro nome temporário quando o antigo já existe; o órfão não é
+   truncado nem substituído.
 7. [ ] **Tirar o pen drive durante a cópia.** Esperado: a linha da fila mostra "Aguardando o dispositivo" em aviso;
    recolocando o pen drive, a cópia continua de onde parou. Se o próprio trabalho se pausar com um aviso, a linha
    mostra o aviso e `Continuar`, que retoma. Cancelar sempre encerra a linha.
@@ -354,7 +355,7 @@ só USB 3; o bit 0 dos sinalizadores da consulta V2 é que indica USB 3, e `UsbS
 2. [ ] **Atalho para arquivo só na nuvem.** Um `.lnk` cujo alvo está só na nuvem. Esperado: o atalho fica com o ícone
    genérico e o alvo não é baixado.
 3. [ ] **Arquivo grande para o OneDrive.** Copie um arquivo de alguns GB para a pasta do OneDrive. Esperado: enquanto
-   copia, o OneDrive não envia o `.~pg.tmp` (nenhum arquivo `.~pg.tmp` aparece no site do OneDrive); só o arquivo
+   copia, o OneDrive não envia o temporário `.~pg-<GUID>.tmp` (nenhum desse padrão aparece no site do OneDrive); só o arquivo
    final sobe, depois que a cópia termina.
 
 ## 12. Pastas que mudam por fora e lugares lentos
@@ -389,23 +390,27 @@ só USB 3; o bit 0 dos sinalizadores da consulta V2 é que indica USB 3, e `UsbS
   botão direito, aberto antes de pedir para fechar): fechar no meio dele o interrompe. Depois de pedir para fechar, o
   menu não abre.
 - Saindo com `Sair assim mesmo`, ou se o Windows encerrar à força, o que ficou no meio fica como numa queda de energia:
-  cópia, o `.~pg.tmp` no destino (o registro diz o caminho); mover entre discos, a origem intacta e o temporário no
+  cópia, o temporário `.~pg-<GUID>.tmp` no destino (o registro diz o caminho); mover entre discos, a origem intacta e o temporário no
   destino; mover no mesmo disco com `Substituir`, talvez o antigo como `<nome>.~pg.old`; exclusão definitiva, o que já
   foi apagado não volta e o resto fica; desfazer, até onde chegou. A próxima abertura não apaga esses temporários
   (veja o item 6 do bloco 10 para tirar à mão).
 - Um temporário num dispositivo que sumiu no meio da gravação (pen drive puxado, ou que parou de responder) não pode
   ser apagado na hora: ele volta com o pen drive. A linha da fila e os detalhes avisam "Ficou um arquivo temporário em
   <caminho>; pode apagá-lo.", e o registro guarda o caminho. Se o mesmo trabalho tentar de novo quando o dispositivo
-  voltar, ou se o mesmo arquivo for copiado de novo para o mesmo lugar, a nova cópia grava por cima dele (no primeiro
-  caso o aviso sai).
+  voltar, ele apaga antes a sobra que ele mesmo deixou e o aviso sai. Outra cópia do mesmo arquivo para o mesmo lugar
+  reserva um nome novo e não toca em temporário que não é dela.
 - Uma janela de Propriedades do Windows aberta antes de fechar o PathGrid fecha junto quando o processo sai (ela
   roda dentro dele). Depois de pedir para fechar, `Alt+Enter` não abre outra.
 - Um dispositivo que ignora o cancelamento do Windows segura a janela até o dono escolher `Sair assim mesmo`.
-- Exclusão definitiva: cada pasta percorrida fica presa até sair, mas o caminho acima da pasta escolhida não. Se ela foi
-  aberta por uma junção, uma unidade de `subst` ou uma unidade de rede mapeada acima dela, e esse link for trocado para
-  outro lugar durante uma pausa, o que ainda falta é procurado pelo caminho de novo e pode cair no lugar novo. Não troque
-  esses links com uma exclusão definitiva pausada ou rodando por eles. Um link dentro da pasta escolhida (junção, link
-  simbólico) nunca é seguido: sai só o link, e o que ele aponta fica.
+- Exclusão definitiva de uma pasta: enquanto ela roda ou está pausada, as pastas acima dela ficam presas (o Windows
+  recusa renomeá-las ou apagá-las), e a cada 100 ms e depois de cada pausa o programa confere se o caminho ainda leva
+  à mesma pasta de verdade. Isso pega junção trocada ou redirecionada, unidade de `subst` e unidade de rede mapeada
+  apontadas para outro lugar: a exclusão para com "O caminho passou a levar a outro lugar durante a exclusão; nada mais
+  foi apagado." Se o lugar não informa nem identidade nem caminho final, a exclusão da pasta não começa. Limite: entre
+  uma conferência e a seguinte (até 100 ms) uma troca dessas ainda pode fazer alguns itens serem procurados no lugar
+  novo; não troque esses links com uma exclusão definitiva rodando por eles. Uma pasta acima que não deixa abrir para
+  listar não fica presa, só conferida. A exclusão de um arquivo solto é uma chamada só e não prende nada.
+  Um link dentro da pasta escolhida (junção, link simbólico) nunca é seguido: sai só o link, e o que ele aponta fica.
 
 ## Resultado
 

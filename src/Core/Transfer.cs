@@ -38,7 +38,7 @@ namespace PathGrid.Core
         // ficou no disco porque nem o Abort conseguiu apagá-lo (dispositivo que sumiu); false quando saiu ou virou o final.
         public static long CopyFile(ILocation src, Item item, ILocation dst, string destPath, bool replaceExisting, bool verify, bool durable,
                                     PauseGate gate, CancellationToken ct, Action<int> onBytes, Journal journal, bool readAhead = false,
-                                    Action<string, bool> onTemp = null)
+                                     Action<string, bool> onTemp = null, Action<string, string> onWriting = null)
         {
             Checkpoint(gate, ct);
             IReader reader = null;
@@ -48,6 +48,9 @@ namespace PathGrid.Core
             {
                 reader = src.OpenRead(item.Path, item.Size, false, readAhead);
                 writer = dst.OpenWrite(destPath, item.Size);
+                if (onWriting != null)
+                    try { onWriting(destPath, writer.TempPath); }
+                    catch (Exception) { }   // instrumentação do fechamento não pode interromper a cópia
                 XxHash64 hash = verify ? new XxHash64() : null;
 
                 // item.Size só escolhe o caminho (um link simbólico informa 0): quem diz onde o arquivo acaba é o leitor.

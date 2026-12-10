@@ -347,6 +347,76 @@ namespace PathGrid.Tests
             }
         }
 
+        // Com a exclusão de uma pasta em andamento (ou pausada), ninguém renomeia a pasta onde ela está nem as de cima.
+        public static void Fs_DeletePermanent_AncestorsCannotBeRenamedMeanwhile()
+        {
+            string d = T.TempDir();
+            string top = Path.Combine(d, "top"), mid = Path.Combine(top, "mid"), alvo = Path.Combine(mid, "alvo");
+            Directory.CreateDirectory(alvo);
+            for (int i = 0; i < 3; i++) File.WriteAllText(Path.Combine(alvo, "f" + i + ".txt"), "x");
+            try
+            {
+                bool tried = false;
+                FsLocation.Instance.DeletePermanent(alvo, delegate
+                {
+                    if (tried) return;
+                    tried = true;
+                    T.Throws<IOException>(() => Directory.Move(mid, Path.Combine(top, "mid2")), "renomear a pasta onde o item está");
+                    T.Throws<IOException>(() => Directory.Move(top, Path.Combine(d, "top2")), "renomear a pasta de cima");
+                }, null);
+                T.True(tried, "o ponto de pausa foi chamado");
+                T.True(!Directory.Exists(alvo), "a pasta saiu");
+                Directory.Move(mid, Path.Combine(top, "mid2"));   // terminou: as pastas de cima estão soltas
+                T.True(Directory.Exists(Path.Combine(top, "mid2")), "depois do fim, renomeia");
+            }
+            finally { FsLocation.Instance.DeletePermanent(d); }
+        }
+
+        // O caminho passa por uma junção e ela é apontada para outro lugar durante uma pausa: ou o Windows recusa a troca
+        // (a junção está presa), ou a exclusão para. Em nenhum caso o lugar novo perde arquivo.
+        public static void Fs_DeletePermanent_JunctionRetargetedMeanwhile_NewPlaceUntouched()
+        {
+            string d = T.TempDir();
+            string a = Path.Combine(d, "a"), b = Path.Combine(d, "b"), elo = Path.Combine(d, "elo");
+            foreach (string lado in new[] { a, b })
+            {
+                Directory.CreateDirectory(Path.Combine(lado, "alvo"));
+                for (int i = 0; i < 5; i++) File.WriteAllText(Path.Combine(lado, "alvo", "f" + i + ".txt"), "x");
+            }
+            MakeJunction(elo, a);
+            try
+            {
+                int calls = 0;
+                bool swapped = false;
+                Exception stopped = null;
+                try
+                {
+                    FsLocation.Instance.DeletePermanent(Path.Combine(elo, "alvo"), delegate
+                    {
+                        if (++calls != 2) return;
+                        try
+                        {
+                            Directory.Delete(elo);   // só o link
+                            MakeJunction(elo, b);
+                            swapped = true;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                        System.Threading.Thread.Sleep(Tuning.PlaceRecheckMs + 50);   // como uma pausa
+                    }, null);
+                }
+                catch (IOException e) { stopped = e; }
+                T.Eq(5, Directory.GetFiles(Path.Combine(b, "alvo")).Length, "o lugar novo não perdeu nada (trocou=" + swapped + ")");
+                if (swapped) T.True(stopped != null, "com a junção trocada, a exclusão parou");
+                else T.True(!Directory.Exists(Path.Combine(a, "alvo")), "sem troca, a exclusão terminou no lugar certo");
+            }
+            finally
+            {
+                if (Directory.Exists(elo)) Directory.Delete(elo);
+                FsLocation.Instance.DeletePermanent(d);
+            }
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool SetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle h, ref long created, ref long accessed, ref long written);
 
