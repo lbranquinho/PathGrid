@@ -1,0 +1,1705 @@
+#if DEV
+using PathGrid.Core;
+using PathGrid.UI;
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace PathGrid.App
+{
+    // Condutor de teste da versão de desenvolvimento: abre a janela, espera os dois painéis listarem, tira a foto e sai,
+    // sem ninguém na tela. /left= e /right= escolhem a pasta de cada painel (vazio = Este Computador), /select= seleciona
+    // no painel esquerdo, /do=m5 mede a meta M5 no painel esquerdo e /do=ocultos mostra os itens ocultos.
+    // /do= também roda comandos de arquivo, com o painel esquerdo ativo e o direito como o outro: copy, move, delete, undo,
+    // newfolder:<nome>, rename:<novo> (o item em foco), clipcopy e clipcut (a seleção esquerda para a área de transferência)
+    // e paste (cola no painel esquerdo). Pode vir várias vezes; cada comando espera a fila ficar ociosa, o
+    // que ele disparou terminar e os dois painéis relerem, e escreve uma linha na saída.
+    // Para olhar a tela: copy& (começa a copiar sem esperar), wait (espera tudo terminar), edit (F2 no item em foco),
+    // tema (troca o tema sem gravar), shot:<png> (foto da janela agora), confirm:<png> (Shift+Del, foto do pedido de
+    // confirmação e Cancelar), properties:<png> (Alt+Enter; confere se a janela continua respondendo, tira a foto e fecha),
+    // rolar:<linhas> (rola a lista esquerda; negativo sobe), digitar:<texto> e tecla:<alt+left|ctrl+r|esc...> (no controle em foco,
+    // sem sair do processo), sobre:<linha do painel direito ou ->[:ctrl|:shift] e soltar (arrastar a seleção esquerda para o
+    // painel direito, simulado dentro do processo pelos mesmos eventos de soltar), teclas:<c|x|v...> (copiar, recortar e
+    // colar chamados em seguida, sem esperar um pelo outro).
+    // Menu de botão direito: menuprobe (monta o menu da seleção esquerda, ou do fundo da pasta sem seleção, sem mostrar, e
+    // lista os verbos; código 1 se não montou) e menu:<png>[:teclado] (abre o menu de verdade, tira a foto e o fecha sem
+    // escolher nada) e menuverb:<verbo> (escolhe o comando com esse verbo sem mostrar o menu).
+    // Fila: selecionar:<padrão> (troca a seleção esquerda), aguardar:<ms>, travar:<ms> (prende a thread da interface, para o vigia M2), filatexto (as linhas do painel da fila),
+    // fila:<linha>:<botão> e fila:limpar (os botões do painel), fechar:<png>[:continuar] (pede para fechar e responde a
+    // pergunta das cópias em andamento), copiapresa:<ms> (copia a seleção para a direita com a primeira gravação presa,
+    // como um dispositivo que não responde) e fecharpresa:<png>:<esperar|sair> (fecha com ela presa e responde a pergunta
+    // do prazo). /shotAfterMs=<ms>: foto extra <shot>-meio.png esse tempo depois do último /do=.
+    // Detalhes: resolve:<replace|skip|keepboth|newer> e retry (os botões da janela de detalhes do último trabalho, sobre
+    // todos os conflitos ou erros; espera terminar e escreve o resultado), detailshot:<png>[:conflitos|:erros|:resumo] e
+    // optionsshot:<png>[:substituir][:semlixeira] (o diálogo de Shift+F5, foto e Cancelar).
+    static class DevDriver
+    {
+        public static string Left, Right, Select, ShotFile;
+        public static readonly List<string> Do = new List<string>();
+        public static bool Exit;
+        public static int ExitCode;
+        public static int ShotAfterMs = -1;   // /shotAfterMs: foto extra (<shot>-meio.png) esse tempo depois do último /do=
+        static bool _middlePending;
+
+        static string _theme;
+        static MainForm _form;
+        static bool _finished, _leftLoaded, _rightLoaded, _ready;
+        const int PaintDelayMs = 600, TimeoutMs = 30000, CommandTimeoutMs = 120000, PollMs = 50;
+
+        // comandos de arquivo
+        static readonly List<string> _commands = new List<string>();
+        static Action _onBothLoaded;
+        static bool _waitLeft, _waitRight;
+
+        // Antes de qualquer leitura das configurações. Devolve false se a linha de comando tem erro (já relatado).
+        public static bool Parse(string[] args)
+        {
+            if (args.Length == 0) return true;
+            // testes nunca mexem nas configurações reais do dono
+            Settings.Dir = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "dev-settings");
+            foreach (string arg in args)
+            {
+                int eq = arg.IndexOf('=');
+                string name = (eq < 0 ? arg : arg.Substring(0, eq)).ToLowerInvariant();
+                string value = eq < 0 ? null : arg.Substring(eq + 1);
+                switch (name)
+                {
+                    case "/left": Left = value; break;
+                    case "/right": Right = value; break;
+                    case "/select": Select = value; break;
+                    case "/do":
+                        if (!KnownDo(value)) return Fail("/do desconhecido: " + arg);
+                        Do.Add(value);
+                        if (value != "m5" && value != "ocultos") _commands.Add(value);
+                        break;
+                    case "/exit":
+                        if (value != null) return Fail("/exit não leva valor: " + arg);
+                        Exit = true;
+                        break;
+                    case "/theme":
+                        if (value != "dark" && value != "light") return Fail("/theme aceita dark ou light: " + arg);
+                        _theme = value;
+                        break;
+                    case "/shot":
+                        if (string.IsNullOrEmpty(value)) return Fail("/shot precisa do nome do arquivo .png");
+                        try { ShotFile = Path.GetFullPath(value); }
+                        catch (Exception ex) { return Fail("caminho inválido em /shot: " + ex.Message); }
+                        break;
+                    case "/shotafterms":
+                        if (!int.TryParse(value, out ShotAfterMs) || ShotAfterMs < 0) return Fail("/shotAfterMs espera um número de ms: " + arg);
+                        break;
+                    default:
+                        return Fail("opção desconhecida: " + arg);
+                }
+            }
+            if (ShotAfterMs >= 0 && ShotFile == null) return Fail("/shotAfterMs precisa de /shot (a foto do meio leva o nome dela com -meio)");
+            return true;
+        }
+
+        static bool KnownDo(string v)
+        {
+            if (v == null) return false;
+            switch (v)
+            {
+                case "m5": case "ocultos": case "copy": case "move": case "delete": case "undo":
+                case "copy&": case "wait": case "edit": case "tema": case "delete2": case "copy2":
+                case "clipcopy": case "clipcut": case "paste": case "retry":
+                    return true;
+            }
+            if (v == "soltar" || v == "censo" || v == "falharordenar" || v == "menuprobe" || v == "filatexto" || v == "favlista") return true;
+            foreach (string p in new[] { "newfolder:", "rename:", "shot:", "confirm:", "properties:", "rolar:", "digitar:", "tecla:", "botao:", "sobre:", "teclas:", "menu:", "menuverb:",
+                "selecionar:", "ordenar:", "abrir:", "medir:", "foco:", "conferir:", "fila:", "aguardar:", "fechar:", "travar:", "copiapresa:", "fecharpresa:", "sessao:", "resolve:", "detailshot:", "optionsshot:", "favmenu:", "favabrir:", "favremover:" })
+                if (v.StartsWith(p, StringComparison.Ordinal) && v.Length > p.Length) return true;
+            return false;
+        }
+
+        // Depois de Theme.Init: o tema pedido vale só para esta execução, sem gravar.
+        public static void ApplyTheme()
+        {
+            if (_theme != null) Theme.Use(_theme == "dark");
+        }
+
+        // Antes de a janela abrir: as pastas pedidas valem só para esta execução (as configurações já foram desviadas).
+        public static void Attach(MainForm form)
+        {
+            _form = form;
+            if (Left != null) form.StartLeft = Left;
+            if (Right != null) form.StartRight = Right;
+            if (Do.Contains("ocultos")) form.StartShowHidden = true;
+            if (Do.Contains("m5"))
+            {
+                // a meta M5 é sobre listar uma pasta; "Este Computador" não conta
+                if (string.IsNullOrEmpty(form.StartLeft))
+                    Fail("/do=m5 precisa de uma pasta no painel esquerdo (/left=caminho); a medição não foi feita");
+                else form.LeftPane.MeasureM5 = true;
+            }
+            form.LeftPane.Loaded += delegate { _leftLoaded = true; if (_waitLeft) { _waitLeft = false; BothLoaded(); } OnLoaded(); };
+            form.RightPane.Loaded += delegate { _rightLoaded = true; if (_waitRight) { _waitRight = false; BothLoaded(); } OnLoaded(); };
+            if (ShotFile == null && !Exit) return;
+            var timeout = new Timer { Interval = TimeoutMs };
+            timeout.Tick += delegate
+            {
+                timeout.Dispose();
+                if (_finished || _ready) return;
+                Fail("tempo esgotado: os painéis não terminaram de listar em " + (TimeoutMs / 1000) + " s (esquerdo: " +
+                    PaneState(form.LeftPane, _leftLoaded) + ", direito: " + PaneState(form.RightPane, _rightLoaded) + ")");
+                Finish();
+            };
+            timeout.Start();
+        }
+
+        static string PaneState(Pane p, bool loadedOnce)
+        {
+            string where = p.CurrentPath.Length == 0 ? "Este Computador" : p.CurrentPath;
+            return where + (p.IsLoading ? " carregando" : loadedOnce ? " pronto" : " sem listar");
+        }
+
+        // Os dois painéis listaram (um redirecionamento por falha conta só quando a pasta final termina).
+        static void OnLoaded()
+        {
+            if (_ready || !_leftLoaded || !_rightLoaded || _form.LeftPane.IsLoading || _form.RightPane.IsLoading) return;
+            _ready = true;
+            if (Select != null) _form.LeftPane.List.SelectMatching(Select);
+            if (_commands.Count == 0) ScheduleMiddleShot();
+            RunCommand(0);
+        }
+
+        // /shotAfterMs: a foto do meio, contada do começo do último comando (que pode esperar a cópia terminar).
+        static void ScheduleMiddleShot()
+        {
+            if (ShotAfterMs < 0) return;
+            _middlePending = true;
+            string file = Path.Combine(Path.GetDirectoryName(ShotFile), Path.GetFileNameWithoutExtension(ShotFile) + "-meio.png");
+            After(Math.Max(1, ShotAfterMs), delegate
+            {
+                Job job = Commands.LastJob;
+                string state = job == null ? "nenhum trabalho" : "último trabalho " + job.Snapshot().State;
+                SaveShot(_form, file, delegate(string e)
+                {
+                    _middlePending = false;
+                    Out("shotAfterMs: " + (e ?? file) + " (" + state + "; fila: " + _form.Queue.RowCount + " linhas)");
+                    string rows = _form.Queue.Describe();
+                    if (rows != "") Out(rows);
+                });
+            });
+        }
+
+        // Depois dos comandos: a foto espera a janela terminar de pintar.
+        static void AfterCommands()
+        {
+            if (ShotFile == null && !Exit) return;
+            var wait = new Timer { Interval = PaintDelayMs };
+            wait.Tick += delegate
+            {
+                if (_savingShots > 0 || _middlePending) return;   // uma foto pedida por shot:, confirm: ou /shotAfterMs ainda por gravar
+                wait.Dispose();
+                if (ShotFile != null) TakeShot();
+                else Finish();
+            };
+            wait.Start();
+        }
+
+        // ------------------------------------------------------------ comandos de arquivo
+
+        static void RunCommand(int i)
+        {
+            if (_finished) return;
+            if (i >= _commands.Count) { AfterCommands(); return; }
+            if (i == _commands.Count - 1) ScheduleMiddleShot();
+            string cmd = _commands[i];
+            string name = cmd.IndexOf(':') < 0 ? cmd : cmd.Substring(0, cmd.IndexOf(':'));
+            string arg = cmd.IndexOf(':') < 0 ? null : cmd.Substring(cmd.IndexOf(':') + 1);
+            Job before = Commands.LastJob;
+            Commands.LastMessage = null;
+            string result = null;
+            bool failed = false;
+            Pane left = _form.LeftPane;
+            _form.SetActive(left);
+            if (!left.Renaming) left.List.Focus();
+            if (RunVisual(i, name, arg)) return;
+            switch (name)
+            {
+                case "copy":
+                    {
+                        var start = System.Diagnostics.Stopwatch.StartNew();
+                        Commands.CopyToOther(_form, false);
+                        long called = start.ElapsedMilliseconds;
+                        if (Commands.LastJob != null && Commands.LastJob != before) WatchStart(Commands.LastJob, start, called);
+                    }
+                    break;
+                case "move":
+                    _moveClock = System.Diagnostics.Stopwatch.StartNew();
+                    Commands.MoveToOther(_form, false);
+                    break;
+                case "delete": Commands.Delete(_form, false); break;
+                case "undo": Commands.Undo(_form); break;
+                case "clipcopy": Commands.ClipboardCopy(_form, false); break;
+                case "clipcut": Commands.ClipboardCopy(_form, true); break;
+                case "paste": Commands.Paste(_form); break;
+                case "newfolder":
+                    Commands.CreateFolder(_form, left, arg, false, delegate(string created)
+                    {
+                        result = created != null ? "Criada " + created : Commands.LastMessage;
+                        failed = created == null;
+                    });
+                    break;
+                case "rename":
+                    Item it = left.List.FocusedItemOrNull;
+                    if (it == null) { result = "nenhum item em foco"; failed = true; break; }
+                    Commands.RenameTo(_form, left, it.Path, arg, delegate(string error)
+                    {
+                        result = error ?? "Renomeado para " + arg;
+                        failed = error != null;
+                    });
+                    break;
+            }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            WaitSettled(clock, delegate
+            {
+                string line;
+                if (name == "copy" || name == "move" || name == "delete" || name == "paste")
+                {
+                    Job job = Commands.LastJob;
+                    if (job == null || job == before) line = "nenhum trabalho (" + Commands.LastMessage + ")";
+                    else
+                    {
+                        JobProgress p = job.Snapshot();
+                        line = p.State + " copiados=" + p.Copied + " iguais=" + p.Identical + " conflitos=" + p.Conflicts + " erros=" + p.Errors;
+                        if (Commands.LastMessage != null) line += " | " + Commands.LastMessage;   // trabalho instantâneo
+                        string startLine = _startLine;
+                        if (startLine != null) line += " | " + startLine;
+                        _startLine = null;
+                    }
+                }
+                else if (name == "undo" || name == "clipcopy" || name == "clipcut") line = Commands.LastMessage;
+                else line = result ?? "sem resposta";
+                if (failed) ExitCode = 1;
+                if (name == "move" && _moveClock != null) line += " | " + _moveClock.ElapsedMilliseconds + " ms até tudo assentar";
+                Out(name + ": " + line);
+                RunCommand(i + 1);
+            });
+        }
+
+        // Os comandos para olhar a tela. true: tratado aqui (e ele mesmo segue para o próximo).
+        static bool RunVisual(int i, string name, string arg)
+        {
+            Pane left = _form.LeftPane;
+            Action next = delegate { RunCommand(i + 1); };
+            switch (name)
+            {
+                case "copy&":
+                    Commands.CopyToOther(_form, false);
+                    Out("copy&: " + (Commands.LastJob != null ? "começou" : Commands.LastMessage));
+                    next();
+                    return true;
+                case "wait":
+                    WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate { Out("wait: tudo terminou"); next(); });
+                    return true;
+                case "edit":
+                    Commands.Rename(_form);
+                    After(500, delegate { Out("edit: " + (left.Renaming ? "caixa aberta" : Commands.LastMessage)); next(); });
+                    return true;
+                case "tema":
+                    Theme.Use(!Theme.P.Dark);
+                    After(400, delegate
+                    {
+                        Out("tema: " + (Theme.P.Dark ? "escuro" : "claro") + (left.Renaming ? ", caixa do nome aberta" : ""));
+                        next();
+                    });
+                    return true;
+                case "shot":
+                    // a janela já está pintada; esperar pouco pega um trabalho rápido ainda no meio
+                    After(100, delegate
+                    {
+                        Job job = Commands.LastJob;
+                        string when = job == null ? "" : " (último trabalho: " + job.Snapshot().State + ")";
+                        SaveShot(_form, arg, delegate(string e) { Out("shot: " + (e ?? arg) + when); next(); });
+                    });
+                    return true;
+                case "confirm":
+                    Job before = Commands.LastJob;
+                    string seen = null;
+                    // o pedido de confirmação é modal: o relógio da janela continua batendo dentro dele
+                    After(1200, delegate
+                    {
+                        foreach (Form x in Application.OpenForms)
+                            if (x != _form && x.Visible)
+                            {
+                                seen = x.Text;
+                                Form dlg = x;
+                                SaveShot(dlg, arg, delegate(string e) { if (e != null) Out("confirm: " + e); });
+                                dlg.Close();   // Cancelar
+                                break;
+                            }
+                    });
+                    Commands.Delete(_form, true);
+                    // depois da foto (a gravação ainda pode estar em andamento: wait ou o fim esperam)
+                    After(800, delegate
+                    {
+                        Out("confirm: " + (seen == null ? "nenhum pedido apareceu (" + Commands.LastMessage + ")"
+                            : "\"" + seen + "\" " + arg + (Commands.LastJob == before ? ", cancelado sem excluir" : ", EXCLUIU")));
+                        next();
+                    });
+                    return true;
+                case "properties":
+                    Properties(arg, next);
+                    return true;
+                case "rolar":
+                    int lines;
+                    if (!int.TryParse(arg, out lines)) { Fail("rolar:<linhas> espera um número: " + arg); Finish(); return true; }
+                    for (int k = 0; k < Math.Abs(lines); k++)
+                        SendMessageW(left.List.Handle, 0x115 /*WM_VSCROLL*/, (UIntPtr)(uint)(lines > 0 ? 1 : 0) /*SB_LINEDOWN/UP*/, IntPtr.Zero);
+                    After(300, delegate { Out("rolar: " + lines + "; " + EditState(left)); next(); });
+                    return true;
+                case "digitar":
+                    // caracteres para o controle em foco desta janela (nada sai do processo)
+                    Control target = Focused();
+                    if (target != null)
+                        foreach (char ch in arg) SendMessageW(target.Handle, 0x102 /*WM_CHAR*/, (UIntPtr)(uint)ch, IntPtr.Zero);
+                    After(300, delegate { Out("digitar: " + arg + " em " + Describe(target) + "; " + EditState(left)); next(); });
+                    return true;
+                case "delete2":
+                case "copy2":
+                    // a tecla repetida: o segundo pedido chega com a consulta à Lixeira do primeiro ainda a caminho
+                    int startedBefore = Commands.Started;
+                    for (int k = 0; k < 2; k++)
+                        if (name == "delete2") Commands.Delete(_form, false); else Commands.CopyToOther(_form, false);
+                    WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                    {
+                        Out(name + ": trabalhos começados=" + (Commands.Started - startedBefore) + " | " + Commands.LastMessage);
+                        next();
+                    });
+                    return true;
+                case "botao":
+                    // o clique do botão da barra, pelo mesmo evento do mouse
+                    PButton b = arg == "copiar" ? _form.CopyButton : arg == "mover" ? _form.MoveButton : arg == "renomear" ? _form.RenameButton
+                        : arg == "novapasta" ? _form.NewFolderButton : arg == "excluir" ? _form.DeleteButton : null;
+                    if (b == null) { Fail("botao: copiar, mover, renomear, novapasta ou excluir: " + arg); Finish(); return true; }
+                    Job beforeClick = Commands.LastJob;
+                    Commands.LastMessage = null;
+                    typeof(Control).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .Invoke(b, new object[] { EventArgs.Empty });
+                    WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                    {
+                        Out("botao: " + arg + "; " + (Commands.LastJob == beforeClick ? "nenhum trabalho" : "trabalho começou") +
+                            "; mensagem: " + (Commands.LastMessage ?? "nenhuma") + "; " + EditState(left));
+                        next();
+                    });
+                    return true;
+                case "teclas":
+                    // Ctrl+C (c), Ctrl+X (x) e Ctrl+V (v) em seguida, sem esperar um pelo outro, como teclas rápidas
+                    int startedBeforeKeys = Commands.Started;
+                    foreach (char ch in arg)
+                    {
+                        if (ch == 'c') Commands.ClipboardCopy(_form, false);
+                        else if (ch == 'x') Commands.ClipboardCopy(_form, true);
+                        else if (ch == 'v') Commands.Paste(_form);
+                        else { Fail("teclas: só c, x e v: " + arg); Finish(); return true; }
+                    }
+                    WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                    {
+                        Out("teclas: " + arg + "; trabalhos começados=" + (Commands.Started - startedBeforeKeys) + " | " + Commands.LastMessage);
+                        next();
+                    });
+                    return true;
+                case "sobre":
+                    // arrastar simulado dentro do processo: a seleção esquerda entra na lista direita e para sobre a linha
+                    // <nome> (ou "-" = área vazia), com :ctrl ou :shift opcional
+                    string over;
+                    if (!DragOverRight(arg, out over)) { Fail("sobre: " + over); Finish(); return true; }
+                    After(300, delegate { Out("sobre: " + over); next(); });
+                    return true;
+                case "soltar":
+                    if (_drag == null) { Fail("soltar sem sobre: antes"); Finish(); return true; }
+                    Job beforeDrop = Commands.LastJob;
+                    Commands.LastMessage = null;
+                    var drop = new DragEventArgs(_drag.Data, _drag.KeyState, _drag.X, _drag.Y, _drag.AllowedEffect, DragDropEffects.None);
+                    _drag = null;
+                    RaiseDrag("OnDragDrop", drop);
+                    WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                    {
+                        string what;
+                        if (Commands.LastJob == beforeDrop) what = "nenhum trabalho" + (Commands.LastMessage != null ? " (" + Commands.LastMessage + ")" : "");
+                        else
+                        {
+                            JobProgress jp = Commands.LastJob.Snapshot();
+                            what = Commands.LastJob.Spec.Kind + " para " + Commands.LastJob.Spec.DestDir + ": " + jp.State + " copiados=" + jp.Copied +
+                                " erros=" + jp.Errors + (Commands.LastMessage != null ? " | " + Commands.LastMessage : "");
+                        }
+                        Out("soltar: devolvido a quem arrastou=" + drop.Effect + "; " + what);
+                        next();
+                    });
+                    return true;
+                case "tecla":
+                    string sent = PressKey(arg);
+                    After(500, delegate { Out("tecla: " + arg + " " + sent + "; " + EditState(left)); next(); });
+                    return true;
+                case "ordenar":
+                    // o clique no cabeçalho da coluna (nome, tamanho, data ou tipo) do painel esquerdo
+                    int col = arg == "nome" ? 0 : arg == "tamanho" ? 1 : arg == "data" ? 2 : arg == "tipo" ? 3 : -1;
+                    if (col < 0) { Fail("ordenar: nome, tamanho, data ou tipo: " + arg); Finish(); return true; }
+                    var sortClock = System.Diagnostics.Stopwatch.StartNew();
+                    left.List.ClickHeader(col);
+                    long clickMs = sortClock.ElapsedMilliseconds;
+                    After(300, delegate
+                    {
+                        Out("ordenar: " + arg + "; clique " + clickMs + " ms; primeiro " + (left.List.Model.Count > 0 ? left.List.Model[0].Name : "-") +
+                            "; " + left.List.Model.Count + " de " + left.List.Model.Total + " à vista; " + left.Selection.Count + " selecionados; linha de estado: " + _form.StatusText);
+                        next();
+                    });
+                    return true;
+                case "medir":
+                    if (arg == "caminhos")
+                    {
+                        // o que F5/F6 fazem antes de montar o trabalho: ler a seleção e montar os caminhos
+                        var mclock = System.Diagnostics.Stopwatch.StartNew();
+                        IList<Item> msel = left.Selection;
+                        double selMs = mclock.Elapsed.TotalMilliseconds;
+                        mclock.Restart();
+                        List<string> mpaths = Commands.PathsForTest(msel);
+                        Out("medir: seleção " + msel.Count + " itens " + selMs.ToString("0.0") + " ms; caminhos " + mpaths.Count + " " + mclock.Elapsed.TotalMilliseconds.ToString("0.0") + " ms");
+                    }
+                    else Out("medir: " + left.MeasureFind(Path.Combine(left.CurrentPath, arg)));
+                    next();
+                    return true;
+                case "foco":
+                    // o estado de foco e seleção do painel esquerdo, com um rótulo
+                    Out("foco: " + arg + ": " + left.List.FocusState());
+                    next();
+                    return true;
+                case "abrir":
+                    // o painel esquerdo vai para a pasta e o próximo passo segue já, com a listagem em andamento
+                    left.Navigate(arg);
+                    next();
+                    return true;
+                case "falharordenar":
+                    // a próxima ordenação fora da thread da interface lança (o caminho de erro do SortDone)
+                    FileList.FailNextSort = true;
+                    next();
+                    return true;
+                case "censo":
+                    {
+                        // o que uma lista ocupa: o censo das estruturas e a memória gerenciada antes e depois de soltá-la
+                        string census = left.List.Model.Census();
+                        long with = GC.GetTotalMemory(true);
+                        var proc = System.Diagnostics.Process.GetCurrentProcess();
+                        long priv = proc.PrivateMemorySize64, ws = proc.WorkingSet64;
+                        left.List.Model.Replace(ListModel.Prepare(null, left.List.Model.Key, left.List.Model.Ascending, false));
+                        left.List.Reload();
+                        long without = GC.GetTotalMemory(true);
+                        Out("censo: " + census);
+                        Out("censo: memória gerenciada depois de GC " + (with / 1048576.0).ToString("0.0") + " MB; sem a lista do painel esquerdo " +
+                            (without / 1048576.0).ToString("0.0") + " MB; a lista: " + ((with - without) / 1048576.0).ToString("0.0") +
+                            " MB; processo (depois do GC forçado) particular " + (priv / 1048576.0).ToString("0.0") + " MB, conjunto de trabalho " + (ws / 1048576.0).ToString("0.0") + " MB");
+                        next();
+                        return true;
+                    }
+                case "conferir":
+                    // a seleção bate com o padrão? (quantos selecionados casam, quantos não, quantos casam na lista)
+                    var pat = new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(arg).Replace("\\*", ".*").Replace("\\?", ".") + "$",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    IList<Item> chosen = left.Selection;
+                    int hit = 0, miss = 0, all = 0;
+                    foreach (Item it in chosen) if (pat.IsMatch(it.Name ?? "")) hit++; else miss++;
+                    for (int k = 0; k < left.List.Model.Count; k++) if (pat.IsMatch(left.List.Model[k].Name ?? "")) all++;
+                    Item fo = left.List.FocusedItemOrNull;
+                    Out("conferir: " + arg + "; " + chosen.Count + " selecionados, " + hit + " casam, " + miss + " não; " + all + " casam na lista de " +
+                        left.List.Model.Count + "; foco " + (fo != null ? fo.Name : "-"));
+                    next();
+                    return true;
+                case "selecionar":
+                    // troca a seleção do painel esquerdo (para enfileirar outra cópia com copy&)
+                    left.List.SelectMatching(arg);
+                    Out("selecionar: " + arg + "; " + left.Selection.Count + " selecionados");
+                    next();
+                    return true;
+                case "aguardar":
+                    int ms;
+                    if (!int.TryParse(arg, out ms) || ms < 1) { Fail("aguardar:<ms> espera um número: " + arg); Finish(); return true; }
+                    After(ms, next);
+                    return true;
+                case "travar":
+                    // prende a thread da interface de propósito: o vigia da meta M2 tem de registrar
+                    int block;
+                    if (!int.TryParse(arg, out block) || block < 1) { Fail("travar:<ms> espera um número: " + arg); Finish(); return true; }
+                    System.Threading.Thread.Sleep(block);
+                    After(300, delegate { Out("travar: " + block + " ms"); next(); });
+                    return true;
+                case "filatexto":
+                    _form.Queue.RefreshNow();
+                    Out("filatexto: " + _form.Queue.RowCount + " linhas" + (_form.Queue.RowCount > 0 ? "\n" + _form.Queue.Describe() : ""));
+                    next();
+                    return true;
+                case "fila":
+                    QueueButton(arg);
+                    next();
+                    return true;
+                case "fechar":
+                    CloseWindow(arg, next);
+                    return true;
+                case "copiapresa":
+                    StuckCopy(arg, next);
+                    return true;
+                case "fecharpresa":
+                    CloseStuck(arg);
+                    return true;
+                case "sessao":
+                    SessionEnd(arg, next);
+                    return true;
+                case "menuprobe":
+                    int count;
+                    List<string> verbs;
+                    string probed = left.Selection.Count > 0 ? left.Selection.Count + " selecionados" : "fundo de " + left.CurrentPath;
+                    if (left.ProbeMenu(out count, out verbs))
+                        Out("menuprobe: " + count + " itens; verbos: " + string.Join(", ", verbs) + " (" + probed + ")");
+                    else
+                    {
+                        ExitCode = 1;
+                        Out("menuprobe: o menu não pôde ser montado (" + probed + ")");
+                    }
+                    next();
+                    return true;
+                case "menu":
+                    ShowMenu(arg, next);
+                    return true;
+                case "menuverb":
+                    ChooseFromMenu(arg, next);
+                    return true;
+                case "resolve":
+                case "retry":
+                    Decide(name == "retry" ? null : arg, next);
+                    return true;
+                case "detailshot":
+                    DetailShot(arg, next);
+                    return true;
+                case "optionsshot":
+                    OptionsShot(arg, next);
+                    return true;
+                case "favlista":
+                    Out("favlista: " + Commands.Favorites.Count + " favoritos" + (Commands.Favorites.Count > 0 ? ": " + string.Join(" | ", Commands.Favorites) : "") +
+                        "; barra de estado: " + _form.StatusText);
+                    next();
+                    return true;
+                case "favmenu":
+                case "favabrir":
+                case "favremover":
+                    Favorites(name, arg, next);
+                    return true;
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------ favoritos
+
+        // favmenu:<png> abre o menu pelo clique do botão Favoritos, tira a foto e fecha sem escolher. favabrir:<n> escolhe
+        // o n-ésimo favorito (1 = o primeiro) pelo clique do item e espera o painel ativo listar. favremover:<n>[:<png>]
+        // solta o botão direito sobre o n-ésimo, fotografa o menu "Remover dos favoritos" e escolhe.
+        static void Favorites(string name, string arg, Action next)
+        {
+            string png = null;
+            int n = 0;
+            if (name == "favmenu") png = Path.GetFullPath(arg);
+            else
+            {
+                string[] parts = arg.Split(new[] { ':' }, 2);
+                if (!int.TryParse(parts[0], out n) || n < 1) { ExitCode = 1; Out(name + ": espera <n> a partir de 1: " + arg); next(); return; }
+                if (parts.Length > 1) png = Path.GetFullPath(parts[1]);
+            }
+            Commands.LastMessage = null;
+            typeof(Control).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .Invoke(_form.FavoritesButton, new object[] { EventArgs.Empty });
+            After(PaintDelayMs, delegate
+            {
+                ToolStripDropDown menu = null;
+                foreach (Control c in OwnDropDowns()) { menu = (ToolStripDropDown)c; break; }
+                if (menu == null) { ExitCode = 1; Out(name + ": o menu não abriu"); next(); return; }
+                var names = new List<string>();
+                var items = new List<ToolStripItem>();
+                foreach (ToolStripItem it in menu.Items)
+                    if (!(it is ToolStripSeparator)) { names.Add(it.Text + (it.Enabled ? "" : " (desligado)")); items.Add(it); }
+                string seen = string.Join(", ", names);
+                if (name == "favmenu")
+                {
+                    Out("favmenu: " + seen + "; " + CaptureNative(menu.Handle, png));
+                    menu.Close();
+                    After(200, next);
+                    return;
+                }
+                if (n > Commands.Favorites.Count) { ExitCode = 1; Out(name + ": não há o favorito " + n + " (" + seen + ")"); menu.Close(); next(); return; }
+                ToolStripItem chosen = items[n - 1];
+                if (name == "favabrir")
+                {
+                    string target = Commands.Favorites[n - 1];
+                    Pane active = _form.Active;
+                    chosen.PerformClick();
+                    menu.Close();
+                    WaitPane(active, delegate
+                    {
+                        Out("favabrir: " + chosen.Text + " (" + target + "); painel em " + active.CurrentPath + "; mensagem: " + _form.StatusText);
+                        next();
+                    });
+                    return;
+                }
+                // botão direito: o mesmo caminho por onde o menu entrega o soltar do botão ao item (o clique que o
+                // Windows Forms manda junto, se mandar, também passa por aqui e não pode navegar)
+                string pathBefore = _form.Active.CurrentPath;
+                var right = new MouseEventArgs(MouseButtons.Right, 1, 10, 10, 0);
+                foreach (string step in new[] { "HandleMouseDown", "HandleMouseUp" })
+                    typeof(ToolStripItem).GetMethod(step, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .Invoke(chosen, new object[] { right });
+                After(PaintDelayMs, delegate
+                {
+                    ToolStripDropDown actions = null;
+                    foreach (Control c in OwnDropDowns()) { actions = (ToolStripDropDown)c; break; }
+                    if (actions == null) { ExitCode = 1; Out("favremover: o menu do botão direito não abriu"); next(); return; }
+                    string shot = png == null ? "sem foto" : CaptureNative(actions.Handle, png);
+                    string text = actions.Items.Count > 0 ? actions.Items[0].Text : "(vazio)";
+                    actions.Items[0].PerformClick();
+                    actions.Close();
+                    After(300, delegate
+                    {
+                        Out("favremover: \"" + text + "\" sobre " + chosen.Text + "; " + shot + "; painel " +
+                            (_form.Active.CurrentPath == pathBefore ? "continua em " : "FOI PARA ") + _form.Active.CurrentPath +
+                            "; mensagem: " + (Commands.LastMessage ?? "nenhuma") + "; agora " + Commands.Favorites.Count + " favoritos");
+                        next();
+                    });
+                });
+            });
+        }
+
+        // Espera o painel terminar de listar (até 15 s).
+        static void WaitPane(Pane p, Action then)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            After(300, delegate { WhenReadyLong(delegate { return !p.IsLoading || clock.ElapsedMilliseconds > 15000; }, then); });
+        }
+
+        static void WhenReadyLong(Func<bool> ready, Action then)
+        {
+            var poll = new Timer { Interval = PollMs };
+            poll.Tick += delegate
+            {
+                if (!ready()) return;
+                poll.Dispose();
+                then();
+            };
+            poll.Start();
+        }
+
+        // ------------------------------------------------------------ detalhes do trabalho e opções de cópia
+
+        // resolve:<replace|skip|keepboth|newer> e retry: abre a janela de detalhes do último trabalho, espera a resposta da
+        // Lixeira, seleciona todos os conflitos (ou vai à aba Erros) e aperta o botão pelo mesmo caminho do clique. A janela
+        // fecha (e recoloca o trabalho na fila); depois, espera tudo terminar e escreve o resultado numa linha.
+        static void Decide(string choice, Action next)
+        {
+            DetailsActions button;
+            switch (choice)
+            {
+                case null: button = DetailsActions.Retry; break;
+                case "replace": button = DetailsActions.Replace; break;
+                case "skip": button = DetailsActions.Skip; break;
+                case "keepboth": button = DetailsActions.KeepBoth; break;
+                case "newer": button = DetailsActions.ReplaceIfNewer; break;
+                default: ExitCode = 1; Out("resolve: use replace, skip, keepboth ou newer: " + choice); next(); return;
+            }
+            string label = choice == null ? "retry" : "resolve:" + choice;
+            Job job = Commands.LastJob;
+            if (job == null) { ExitCode = 1; Out(label + ": nenhum trabalho"); next(); return; }
+            string pressed = "a janela não abriu";
+            Dialogs.Shown = delegate(Form f)
+            {
+                Dialogs.Shown = null;
+                var d = f as JobDetailsForm;
+                if (d == null) { f.Close(); return; }
+                WhenReady(delegate { return d.BinAnswered; }, delegate
+                {
+                    if (button == DetailsActions.Retry) d.ShowTab(DetailsTab.Errors);
+                    else
+                    {
+                        d.ShowTab(DetailsTab.Conflicts);
+                        d.SelectAllConflicts();
+                    }
+                    bool ok = d.Press(button);
+                    if (!ok) ExitCode = 1;
+                    pressed = ok ? "apertado" : "botão DESLIGADO (" + d.Describe().Replace('\n', ' ') + ")";
+                    if (!d.IsDisposed && d.Visible) d.Close();
+                });
+            };
+            Dialogs.JobDetails(_form, job, CopyQueue.Instance);   // modal: volta quando a janela fecha
+            Dialogs.Shown = null;
+            WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+            {
+                JobProgress p = job.Snapshot();
+                Out(label + ": " + pressed + "; " + p.State + " copiados=" + p.Copied + " iguais=" + p.Identical + " conflitos=" + p.Conflicts + " erros=" + p.Errors);
+                next();
+            });
+        }
+
+        // detailshot:<png>[:conflitos|:erros|:resumo]: a janela de detalhes do último trabalho, na aba pedida (ou na que
+        // abre sozinha; :conflitos também seleciona todas as linhas), foto e fecha sem decidir nada.
+        static void DetailShot(string arg, Action next)
+        {
+            DetailsTab? tab = null;
+            foreach (var t in new[] { new KeyValuePair<string, DetailsTab>(":conflitos", DetailsTab.Conflicts),
+                new KeyValuePair<string, DetailsTab>(":erros", DetailsTab.Errors), new KeyValuePair<string, DetailsTab>(":resumo", DetailsTab.Summary) })
+                if (arg.EndsWith(t.Key, StringComparison.Ordinal)) { tab = t.Value; arg = arg.Substring(0, arg.Length - t.Key.Length); }
+            string png = Path.GetFullPath(arg);
+            Job job = Commands.LastJob;
+            if (job == null) { ExitCode = 1; Out("detailshot: nenhum trabalho"); next(); return; }
+            Dialogs.Shown = delegate(Form f)
+            {
+                Dialogs.Shown = null;
+                var d = (JobDetailsForm)f;
+                WhenReady(delegate { return d.BinAnswered; }, delegate
+                {
+                    if (tab.HasValue) d.ShowTab(tab.Value);
+                    if (tab == DetailsTab.Conflicts) d.SelectAllConflicts();   // pedida pelo nome: com as linhas selecionadas
+                    After(PaintDelayMs, delegate
+                    {
+                        Out("detailshot: " + SaveNow(d, png) + "; " + d.Describe());
+                        d.Close();
+                    });
+                });
+            };
+            Dialogs.JobDetails(_form, job, CopyQueue.Instance);
+            Dialogs.Shown = null;
+            next();
+        }
+
+        // optionsshot:<png>[:substituir][:semlixeira]: Shift+F5 na seleção esquerda; com :substituir escolhe Substituir, com
+        // :semlixeira troca o destino por uma unidade que não existe (sem Lixeira). Foto e Cancelar: nada começa.
+        static void OptionsShot(string arg, Action next)
+        {
+            bool noBin = false, replace = false;
+            for (;;)
+            {
+                if (arg.EndsWith(":semlixeira", StringComparison.Ordinal)) { noBin = true; arg = arg.Substring(0, arg.Length - 11); }
+                else if (arg.EndsWith(":substituir", StringComparison.Ordinal)) { replace = true; arg = arg.Substring(0, arg.Length - 11); }
+                else break;
+            }
+            string png = Path.GetFullPath(arg);
+            Job before = Commands.LastJob;
+            bool done = false;
+            Dialogs.Shown = delegate(Form f)
+            {
+                Dialogs.Shown = null;
+                var o = f as CopyOptionsForm;
+                if (o == null) { f.Close(); done = true; return; }
+                if (noBin) o.SetDest(UnusedDrive() + @"\Backup");
+                if (replace) o.Choose(ConflictPolicy.Replace);
+                // com o destino trocado, a consulta só sai depois da pausa da digitação
+                After(noBin ? Tuning.OptionsRecheckMs + 100 : 1, delegate
+                {
+                    WhenReady(delegate { return o.BinAnswered; }, delegate
+                    {
+                        After(PaintDelayMs, delegate
+                        {
+                            Out("optionsshot: " + SaveNow(o, png) + "; " + o.Describe());
+                            o.DialogResult = DialogResult.Cancel;
+                            done = true;
+                        });
+                    });
+                });
+            };
+            Commands.CopyToOther(_form, true);
+            var poll = new Timer { Interval = PollMs };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            poll.Tick += delegate
+            {
+                if (!done && clock.ElapsedMilliseconds < 15000) return;
+                poll.Dispose();
+                Dialogs.Shown = null;
+                if (!done) { ExitCode = 1; Out("optionsshot: o diálogo não apareceu (" + Commands.LastMessage + ")"); }
+                Out("optionsshot: cancelado; " + (Commands.LastJob == before ? "nenhum trabalho começou" : "UM TRABALHO COMEÇOU"));
+                next();
+            };
+            poll.Start();
+        }
+
+        static string UnusedDrive()
+        {
+            var used = new HashSet<char>();
+            foreach (string d in Environment.GetLogicalDrives()) used.Add(char.ToUpperInvariant(d[0]));
+            for (char c = 'Z'; c > 'D'; c--)
+                if (!used.Contains(c)) return c + ":";
+            return "Q:";
+        }
+
+        // Espera a condição (até 10 s) com o relógio desta thread, que segue batendo dentro de uma janela modal.
+        static void WhenReady(Func<bool> ready, Action then)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var poll = new Timer { Interval = PollMs };
+            poll.Tick += delegate
+            {
+                if (!ready() && clock.ElapsedMilliseconds < 10000) return;
+                poll.Dispose();
+                if (!ready()) Out("aviso: a Lixeira do destino não respondeu em 10 s");
+                then();
+            };
+            poll.Start();
+        }
+
+        // fila:<linha>:<botão> aperta o botão da linha do painel da fila pelo mesmo caminho do clique (pausar, retomar,
+        // continuar, cancelar, subir, descer, iniciar, detalhes, dispensar); fila:limpar aperta "Limpar concluídos".
+        static void QueueButton(string arg)
+        {
+            QueuePanel q = _form.Queue;
+            q.RefreshNow();
+            bool ok;
+            if (arg == "limpar") ok = q.PressRow(-1, RowButtons.None);
+            else
+            {
+                int colon = arg.IndexOf(':'), row;
+                RowButtons b;
+                if (colon < 0 || !int.TryParse(arg.Substring(0, colon), out row) || !ButtonNamed(arg.Substring(colon + 1), out b))
+                {
+                    Fail("fila:<linha>:<botão> ou fila:limpar: " + arg);
+                    return;
+                }
+                ok = q.PressRow(row, b);
+            }
+            if (!ok) ExitCode = 1;
+            Out("fila: " + arg + (ok ? " apertado" : " NÃO está na tela"));
+        }
+
+        static bool ButtonNamed(string name, out RowButtons b)
+        {
+            switch (name)
+            {
+                case "pausar": b = RowButtons.Pause; return true;
+                case "retomar": b = RowButtons.Resume; return true;
+                case "continuar": b = RowButtons.Continue; return true;
+                case "cancelar": b = RowButtons.Cancel; return true;
+                case "subir": b = RowButtons.Up; return true;
+                case "descer": b = RowButtons.Down; return true;
+                case "iniciar": b = RowButtons.StartNow; return true;
+                case "detalhes": b = RowButtons.Details; return true;
+                case "dispensar": b = RowButtons.Dismiss; return true;
+            }
+            b = RowButtons.None;
+            return false;
+        }
+
+        // fechar:<png>[:continuar]: pede para fechar a janela. Com a pergunta aberta (o relógio desta thread continua batendo
+        // dentro dela), tira a foto e responde "Cancelar cópias e sair" ou, com :continuar, "Continuar copiando" (e segue).
+        static void CloseWindow(string arg, Action next)
+        {
+            const string keepSuffix = ":continuar", copySuffix = ":copiar";
+            bool keep = arg.EndsWith(keepSuffix, StringComparison.Ordinal);
+            bool copyAfter = arg.EndsWith(copySuffix, StringComparison.Ordinal);
+            if (copyAfter) arg = arg.Substring(0, arg.Length - copySuffix.Length);
+            string png = Path.GetFullPath(keep ? arg.Substring(0, arg.Length - keepSuffix.Length) : arg);
+            bool active = CopyQueue.Instance.HasActive;
+            string seen = null;
+            After(1200, delegate
+            {
+                Form dlg = OpenDialog();
+                if (dlg == null) return;
+                seen = dlg.Text;
+                Out("fechar: pergunta \"" + seen + "\"; " + SaveNow(dlg, png) + "; resposta: " + (keep ? "Continuar copiando" : "Cancelar cópias e sair"));
+                dlg.DialogResult = keep ? DialogResult.Cancel : DialogResult.OK;
+            });
+            _form.Close();   // com a pergunta aberta, só volta quando ela fecha
+            if (_form.IsDisposed) { Out("fechar: fechou sem perguntar (ativo=" + active + ")"); return; }
+            if (seen == null) { Out("fechar: nenhuma pergunta e a janela continua aberta (ativo=" + active + ")"); ExitCode = 1; next(); return; }
+            if (keep) { After(300, delegate { Out("fechar: a janela continua aberta; ativo=" + CopyQueue.Instance.HasActive); next(); }); return; }
+            Out("fechar: cancelando; a janela fecha sozinha quando a fila parar");
+            if (copyAfter) CopyWhileClosing();
+        }
+
+        // fechar:<png>:copiar — com a janela esperando para fechar, um comando de copiar tem de ser recusado, e um
+        // trabalho posto direto na fila (como o desfazer faz) tem de ser cancelado antes de a janela fechar.
+        static void CopyWhileClosing()
+        {
+            Job before = Commands.LastJob;
+            Commands.CopyToOther(_form, false);
+            Out("fechar: copiar durante o fechamento: " + (Commands.LastJob != before ? "COMEÇOU (errado)" : Commands.LastMessage));
+            var paths = new List<string>();
+            foreach (Item it in _form.LeftPane.Selection) paths.Add(it.Path);
+            Job direct = CopyQueue.Instance.Enqueue(new JobSpec
+            {
+                Kind = JobKind.Copy, Source = _form.LeftPane.Provider, Dest = _form.RightPane.Provider,
+                SourcePaths = paths, DestDir = _form.RightPane.CurrentPath
+            });
+            Out("fechar: um trabalho entrou direto na fila durante o fechamento");
+            _form.FormClosed += delegate
+            {
+                JobProgress p = direct.Snapshot();
+                Out("fechar: ao fechar, o trabalho direto está " + p.State + " (copiados=" + p.Copied + "); fila ativa=" + CopyQueue.Instance.HasActive);
+            };
+        }
+
+        // copiapresa:<ms> — copia a seleção esquerda para o painel direito por um destino cuja primeira gravação fica presa
+        // <ms> ignorando o cancelamento, como um dispositivo que não responde. Segue sem esperar a cópia.
+        static string _stuckFinal;   // o caminho final do primeiro item da cópia presa (o temporário é PathUtil.TempFor dele)
+
+        static void StuckCopy(string arg, Action next)
+        {
+            int ms;
+            if (!int.TryParse(arg, out ms) || ms < 1) { Fail("copiapresa:<ms> espera um número: " + arg); Finish(); return; }
+            var paths = new List<string>();
+            foreach (Item it in _form.LeftPane.Selection) paths.Add(it.Path);
+            if (paths.Count == 0) { Fail("copiapresa: nada selecionado à esquerda"); Finish(); return; }
+            _stuckFinal = PathUtil.Combine(_form.RightPane.CurrentPath, PathUtil.Name(paths[0]));
+            Job job = Commands.Start(_form, new JobSpec
+            {
+                Kind = JobKind.Copy, Source = _form.LeftPane.Provider, Dest = new StuckLocation(_form.RightPane.Provider, ms),
+                SourcePaths = paths, DestDir = _form.RightPane.CurrentPath
+            });
+            Out("copiapresa: " + (job != null ? "começou; a primeira gravação fica presa " + ms + " ms" : Commands.LastMessage));
+            After(1500, next);
+        }
+
+        // fecharpresa:<png>:<esperar|sair> — pede para fechar com a cópia presa: responde "Cancelar cópias e sair" (foto
+        // <png>-pergunta.png), tira a foto da janela esperando (<png>-esperando.png) e espera a pergunta do prazo; tira a
+        // foto dela (<png>.png) e responde "Continuar esperando" ou "Sair assim mesmo". Quando a janela fecha, diz depois
+        // de quanto tempo e se o temporário da cópia presa ficou no disco.
+        static void CloseStuck(string arg)
+        {
+            int colon = arg.LastIndexOf(':');
+            string answer = colon < 0 ? "" : arg.Substring(colon + 1);
+            if (answer != "esperar" && answer != "sair") { Fail("fecharpresa:<png>:<esperar|sair>: " + arg); Finish(); return; }
+            string png = Path.GetFullPath(arg.Substring(0, colon));
+            string baseName = png.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ? png.Substring(0, png.Length - 4) : png;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            _form.FormClosed += delegate
+            {
+                string temp = _stuckFinal == null ? null : PathUtil.TempFor(_stuckFinal);
+                Out("fecharpresa: a janela fechou depois de " + clock.ElapsedMilliseconds + " ms; fila ativa=" + CopyQueue.Instance.HasActive
+                    + (temp == null ? "" : "; temporário " + temp + (File.Exists(temp) ? " FICOU no disco" : " não está no disco")));
+            };
+            After(1200, delegate
+            {
+                Form dlg = OpenDialog();
+                if (dlg == null) return;
+                Out("fecharpresa: primeira pergunta; " + SaveNow(dlg, baseName + "-pergunta.png"));
+                dlg.DialogResult = DialogResult.OK;
+            });
+            _form.Close();   // com a pergunta aberta, só volta quando ela fecha
+            if (_form.IsDisposed) { Out("fecharpresa: fechou sem perguntar"); return; }
+            Out("fecharpresa: cancelando; esperando a pergunta do prazo");
+            After(3000, delegate
+            {
+                if (_form.IsDisposed) return;
+                Out("fecharpresa: linha de estado: " + _form.StatusText + "; " + SaveNow(_form, baseName + "-esperando.png"));
+            });
+            var poll = new Timer { Interval = 200 };
+            bool answered = false;
+            poll.Tick += delegate
+            {
+                if (_form.IsDisposed || answered) { poll.Dispose(); return; }
+                Form dlg = OpenDialog();
+                if (dlg == null) return;
+                answered = true;
+                poll.Dispose();
+                Out("fecharpresa: pergunta do prazo depois de " + clock.ElapsedMilliseconds + " ms; " + SaveNow(dlg, png)
+                    + "; resposta: " + (answer == "sair" ? CloseRules.TextLeaveAnyway : CloseRules.TextKeepWaiting));
+                dlg.DialogResult = answer == "sair" ? DialogResult.OK : DialogResult.Cancel;
+            };
+            poll.Start();
+        }
+
+        // sessao:<espera|cancela|forcada> — o pedido do Windows para encerrar a sessão, entregue à janela dentro do processo
+        // (WM_QUERYENDSESSION). Diz o que a janela respondeu, o motivo registrado e se apareceu alguma pergunta (ninguém
+        // está lá para responder: uma pergunta é fechada aqui e conta como erro). Depois: espera, a janela fecha sozinha
+        // quando o trabalho parar; cancela, o Windows desiste (WM_ENDSESSION 0) e a janela tem de continuar aberta;
+        // forcada, o Windows encerra assim mesmo (WM_ENDSESSION 1) e o registro tem de dizer o que ficou para trás.
+        const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool ShutdownBlockReasonQuery(IntPtr h, System.Text.StringBuilder buf, ref int size);
+
+        static void SessionEnd(string arg, Action next)
+        {
+            if (arg != "espera" && arg != "cancela" && arg != "forcada") { Fail("sessao:<espera|cancela|forcada>: " + arg); Finish(); return; }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            string asked = null;
+            After(1500, delegate
+            {
+                Form dlg = OpenDialog();
+                if (dlg == null) return;
+                asked = dlg.Text;
+                dlg.DialogResult = DialogResult.Cancel;
+            });
+            IntPtr answer = SendMessageW(_form.Handle, WM_QUERYENDSESSION, UIntPtr.Zero, IntPtr.Zero);
+            Out("sessao: WM_QUERYENDSESSION respondido em " + clock.ElapsedMilliseconds + " ms com " + answer + (answer == IntPtr.Zero ? " (segura)" : " (pode encerrar)")
+                + "; motivo: " + BlockReason() + "; ativo=" + CopyQueue.Instance.HasActive);
+            _form.FormClosed += delegate
+            {
+                Out("sessao: a janela fechou depois de " + clock.ElapsedMilliseconds + " ms; fila ativa=" + CopyQueue.Instance.HasActive
+                    + "; motivo: " + BlockReason());
+            };
+            After(2000, delegate
+            {
+                if (asked != null) { ExitCode = 1; Out("sessao: ERRO, apareceu a pergunta \"" + asked + "\" durante o encerramento"); }
+                if (_form.IsDisposed) return;
+                Out("sessao: linha de estado: " + _form.StatusText);
+                if (arg == "espera") return;   // a janela fecha sozinha quando o trabalho parar
+                SendMessageW(_form.Handle, WM_ENDSESSION, arg == "forcada" ? new UIntPtr(1) : UIntPtr.Zero, IntPtr.Zero);
+                if (arg == "forcada")
+                {
+                    string log = "";
+                    try
+                    {
+                        string[] lines = File.ReadAllLines(Log.FilePath);
+                        for (int i = Math.Max(0, lines.Length - 3); i < lines.Length; i++) log += "\n  " + lines[i];
+                    }
+                    catch (Exception ex) { log = ex.Message; }
+                    Out("sessao: WM_ENDSESSION 1; fim do registro:" + log);
+                    return;   // o processo seguiria até o Windows o encerrar; aqui a janela fecha quando o trabalho parar
+                }
+                After(500, delegate
+                {
+                    Out("sessao: WM_ENDSESSION 0; janela aberta=" + !_form.IsDisposed + "; fechando=" + _form.ClosingForCopies
+                        + "; motivo: " + BlockReason() + "; linha de estado: " + _form.StatusText);
+                    next();
+                });
+            });
+        }
+
+        static string BlockReason()
+        {
+            if (_form.IsDisposed) return "(janela fechada)";
+            var buf = new System.Text.StringBuilder(256);
+            int size = buf.Capacity;
+            return ShutdownBlockReasonQuery(_form.Handle, buf, ref size) ? "\"" + buf.ToString() + "\"" : "nenhum";
+        }
+
+        // Destino de teste: a primeira gravação fica presa o tempo pedido, sem ver o cancelamento; o resto passa direto.
+        sealed class StuckLocation : ILocation
+        {
+            readonly ILocation _d;
+            readonly int _holdMs;
+            int _held;
+
+            public StuckLocation(ILocation inner, int holdMs) { _d = inner; _holdMs = holdMs; }
+
+            public IWriter OpenWrite(string finalPath, long sizeHint) { return new StuckWriter(this, _d.OpenWrite(finalPath, sizeHint)); }
+
+            sealed class StuckWriter : IWriter
+            {
+                readonly StuckLocation _o;
+                readonly IWriter _w;
+                public StuckWriter(StuckLocation o, IWriter w) { _o = o; _w = w; }
+                public string TempPath { get { return _w.TempPath; } }
+                public void Write(Block b)
+                {
+                    if (System.Threading.Interlocked.Exchange(ref _o._held, 1) == 0) System.Threading.Thread.Sleep(_o._holdMs);
+                    _w.Write(b);
+                }
+                public void Close(bool flush) { _w.Close(flush); }
+                public void Commit(Item source, bool replaceExisting) { _w.Commit(source, replaceExisting); }
+                public void Abort() { _w.Abort(); }
+                public void Dispose() { _w.Dispose(); }
+            }
+
+            public void List(string dir, Action<IList<Item>> onChunk, System.Threading.CancellationToken ct) { _d.List(dir, onChunk, ct); }
+            public Item Stat(string path) { return _d.Stat(path); }
+            public IReader OpenRead(string path, long sizeHint, bool noCache, bool readAhead = false) { return _d.OpenRead(path, sizeHint, noCache, readAhead); }
+            public void CreateDir(string path) { _d.CreateDir(path); }
+            public void Rename(string path, string newPath) { _d.Rename(path, newPath); }
+            public void DeletePermanent(string path) { _d.DeletePermanent(path); }
+            public void DeletePermanent(string path, Action checkpoint, Action<string> deleted) { _d.DeletePermanent(path, checkpoint, deleted); }
+            public void RemoveEmptyDir(string path) { _d.RemoveEmptyDir(path); }
+            public string FileId(string path) { return _d.FileId(path); }
+            public string RealPath(string path) { return _d.RealPath(path); }
+            public bool CanRecycle(string path) { return _d.CanRecycle(path); }
+            public IList<string> Recycle(IList<string> paths) { return _d.Recycle(paths); }
+            public void Restore(string token, string originalPath) { _d.Restore(token, originalPath); }
+            public long FreeSpace(string path) { return _d.FreeSpace(path); }
+            public bool SameVolume(string a, string b) { return _d.SameVolume(a, b); }
+            public string VolumeOf(string path) { return _d.VolumeOf(path); }
+            public string DeviceKey(string path) { return _d.DeviceKey(path); }
+            public DeviceKind KindOf(string path) { return _d.KindOf(path); }
+            public bool IsOnline(string path) { return _d.IsOnline(path); }
+        }
+
+        static Form OpenDialog()
+        {
+            foreach (Form x in Application.OpenForms)
+                if (x != _form && x.Visible) return x;
+            return null;
+        }
+
+        // Foto gravada aqui mesmo: a janela pode fechar e o processo sair logo depois.
+        static string SaveNow(Form w, string file)
+        {
+            try
+            {
+                using (var bmp = new Bitmap(w.Width, w.Height))
+                {
+                    w.DrawToBitmap(bmp, new Rectangle(Point.Empty, w.Size));
+                    bmp.Save(file, ImageFormat.Png);
+                }
+                return "foto em " + file;
+            }
+            catch (Exception ex) { return "foto falhou: " + ex.Message; }
+        }
+
+        // menu:<png>[:teclado]: o pedido de menu chega à lista esquerda como chega do Windows (WM_CONTEXTMENU no ponto da
+        // primeira linha selecionada, ou na área vazia; com :teclado, sem ponto, como a tecla Menu). Enquanto o menu está
+        // aberto, o relógio desta thread continua batendo dentro dele: tira a foto e fecha sem escolher nada.
+        static void ShowMenu(string arg, Action next)
+        {
+            const string kbSuffix = ":teclado";
+            bool keyboard = arg.EndsWith(kbSuffix, StringComparison.Ordinal);
+            string png = Path.GetFullPath(keyboard ? arg.Substring(0, arg.Length - kbSuffix.Length) : arg);
+            FileList list = _form.LeftPane.List;
+            IntPtr lp = MenuPoint(keyboard);
+            string seen = "nenhum menu apareceu em 15 s";
+            int ticks = 0, found = 0;
+            var poll = new Timer { Interval = 200 };
+            poll.Tick += delegate
+            {
+                ticks++;
+                IntPtr w = MenuWindow();
+                if (w != IntPtr.Zero) found++;
+                if (found < 8 && ticks < 75) return;   // aberto há pouco: espera a animação, os ícones e o texto
+                poll.Dispose();
+                if (w != IntPtr.Zero)
+                {
+                    RECT rr;
+                    GetWindowRect(w, out rr);
+                    seen = "aberto (" + (rr.Right - rr.Left) + "x" + (rr.Bottom - rr.Top) + "); " + CaptureNative(w, png);
+                    EndMenu();   // fecha sem escolher
+                }
+            };
+            poll.Start();
+            Commands.LastMessage = null;
+            // a mensagem só volta quando o menu fecha
+            SendMessageW(list.Handle, 0x7B /*WM_CONTEXTMENU*/, (UIntPtr)(ulong)list.Handle.ToInt64(), lp);
+            poll.Dispose();
+            Action report = delegate
+            {
+                WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                {
+                    Out("menu: " + (keyboard ? "teclado; " : "mouse; ") + seen + "; seleção=" + _form.LeftPane.Selection.Count +
+                        "; mensagem: " + (Commands.LastMessage ?? "nenhuma"));
+                    next();
+                });
+            };
+            if (found > 0) { report(); return; }
+            // o menu do Windows não veio: o próprio (ContextMenuStrip) não prende a mensagem; foto dele e fecha
+            After(800, delegate
+            {
+                foreach (Control c in OwnDropDowns())
+                {
+                    var dd = (ToolStripDropDown)c;
+                    var names = new List<string>();
+                    foreach (ToolStripItem it in dd.Items)
+                        if (!(it is ToolStripSeparator)) names.Add(it.Text + (it.Enabled ? "" : " (desligado)"));
+                    seen = "menu próprio: " + string.Join(", ", names) + "; " + CaptureNative(dd.Handle, png);
+                    dd.Close();
+                    break;
+                }
+                report();
+            });
+        }
+
+        // O lParam de WM_CONTEXTMENU: o ponto da primeira linha selecionada da lista esquerda (ou da área vazia), em
+        // coordenadas da tela; -1 = pelo teclado.
+        static IntPtr MenuPoint(bool keyboard)
+        {
+            if (keyboard) return new IntPtr(-1);
+            FileList list = _form.LeftPane.List;
+            IList<Item> sel = _form.LeftPane.Selection;
+            Point client;
+            Rectangle r = sel.Count > 0 ? list.NameTextBounds(sel[0].Name) : Rectangle.Empty;
+            if (!r.IsEmpty) client = new Point(r.X + Theme.S(10), r.Y + r.Height / 2);
+            else client = new Point(Theme.S(40), list.ClientSize.Height - Theme.S(8));
+            Point s = list.PointToScreen(client);
+            return new IntPtr((s.Y << 16) | (s.X & 0xFFFF));
+        }
+
+        // menuverb:<verbo>: o mesmo pedido de menu, mas sem mostrar: o comando com esse verbo é escolhido como se fosse
+        // clicado (passa pelo encaminhamento aos comandos do programa ou vai ao Windows). Com properties, espera a janela
+        // de propriedades do item, tira a foto (bin\t21-menuverb-properties.png) e a fecha.
+        static void ChooseFromMenu(string verb, Action next)
+        {
+            FileList list = _form.LeftPane.List;
+            IList<Item> sel = _form.LeftPane.Selection;
+            string name = sel.Count > 0 ? (sel[0].Name ?? Path.GetFileName(sel[0].Path)) : null;
+            Job before = Commands.LastJob;
+            Commands.LastMessage = null;
+            PathGrid.Shell.ShellMenu.ChooseVerb = verb;
+            try { SendMessageW(list.Handle, 0x7B /*WM_CONTEXTMENU*/, (UIntPtr)(ulong)list.Handle.ToInt64(), MenuPoint(false)); }
+            finally { PathGrid.Shell.ShellMenu.ChooseVerb = null; }
+            string after = "pasta=" + _form.LeftPane.CurrentPath + "; caixa do nome " + (_form.LeftPane.Renaming ? "aberta" : "fechada") +
+                "; trabalho " + (Commands.LastJob == before ? "nenhum" : Commands.LastJob.Spec.Kind.ToString());
+            if (verb != "properties" || name == null)
+            {
+                WaitSettled(System.Diagnostics.Stopwatch.StartNew(), delegate
+                {
+                    Out("menuverb: " + verb + "; " + after + "; mensagem: " + (Commands.LastMessage ?? "nenhuma"));
+                    next();
+                });
+                return;
+            }
+            IntPtr main = _form.Handle;
+            string png = Path.GetFullPath(Path.Combine("bin", "t21-menuverb-properties.png"));
+            Starter.Shared.Run(delegate
+            {
+                IntPtr w = IntPtr.Zero;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (w == IntPtr.Zero && clock.ElapsedMilliseconds < 10000)
+                {
+                    w = FindOwnWindow(main, name);
+                    if (w == IntPtr.Zero) System.Threading.Thread.Sleep(100);
+                }
+                string line;
+                if (w == IntPtr.Zero) line = "nenhuma janela de propriedades apareceu";
+                else
+                {
+                    System.Threading.Thread.Sleep(1500);
+                    line = "janela de propriedades aberta; " + CaptureNative(w, png);
+                    PostMessageW(w, 0x10 /*WM_CLOSE*/, UIntPtr.Zero, IntPtr.Zero);
+                    var closing = System.Diagnostics.Stopwatch.StartNew();
+                    while (IsWindow(w) && closing.ElapsedMilliseconds < 5000) System.Threading.Thread.Sleep(100);
+                    line += IsWindow(w) ? "; NÃO fechou" : "; fechou";
+                }
+                try { _form.BeginInvoke((Action)delegate { Out("menuverb: properties; " + line); next(); }); }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        // Menus do WinForms abertos agora (janelas de topo visíveis deste processo que são ToolStripDropDown).
+        static List<Control> OwnDropDowns()
+        {
+            var list = new List<Control>();
+            uint pid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint wp;
+                GetWindowThreadProcessId(h, out wp);
+                if (wp != pid || !IsWindowVisible(h)) return true;
+                Control c = Control.FromHandle(h);
+                if (c is ToolStripDropDown) list.Add(c);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        // A janela de menu (classe #32768) visível deste processo.
+        static IntPtr MenuWindow()
+        {
+            uint pid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint wp;
+                GetWindowThreadProcessId(h, out wp);
+                if (wp != pid || !IsWindowVisible(h)) return true;
+                var sb = new System.Text.StringBuilder(64);
+                GetClassNameW(h, sb, sb.Capacity);
+                if (sb.ToString() != "#32768") return true;
+                found = h;
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        [DllImport("user32.dll")] static extern bool EndMenu();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
+
+        static DragEventArgs _drag;   // o último sobre:, para o soltar
+
+        static bool DragOverRight(string arg, out string result)
+        {
+            // o nome pode ter ":" (unidades em "Este Computador"): a tecla só conta no fim
+            string row = arg, key = null;
+            foreach (string k in new[] { ":ctrl", ":shift" })
+                if (arg.EndsWith(k, StringComparison.Ordinal)) { row = arg.Substring(0, arg.Length - k.Length); key = k.Substring(1); }
+            int keys = 1;   // botão esquerdo
+            if (key != null) keys |= key == "ctrl" ? 8 : 4;
+            FileList list = _form.RightPane.List;
+            Point client;
+            if (row == "-") client = new Point(Theme.S(40), list.ClientSize.Height - Theme.S(8));
+            else
+            {
+                Rectangle r = list.NameTextBounds(row);
+                if (r.IsEmpty) { result = "linha não encontrada no painel direito: " + row; return false; }
+                client = new Point(r.X + Theme.S(10), r.Y + r.Height / 2);
+            }
+            var paths = new List<string>();
+            foreach (Item it in _form.LeftPane.Selection) paths.Add(it.Path);
+            Point screen = list.PointToScreen(client);
+            IDataObject data = PathGrid.Shell.ClipboardFiles.ForDrag(paths);
+            var e = new DragEventArgs(data, keys, screen.X, screen.Y, DragDropEffects.Copy | DragDropEffects.Move, DragDropEffects.None);
+            RaiseDrag("OnDragEnter", e);
+            var e2 = new DragEventArgs(data, keys, screen.X, screen.Y, DragDropEffects.Copy | DragDropEffects.Move, DragDropEffects.None);
+            RaiseDrag("OnDragOver", e2);
+            _drag = e2;
+            result = paths.Count + " itens sobre " + row + (key != null ? " com " + key : "") + ": efeito=" + e2.Effect +
+                ", linha destacada=" + (list.DropRow >= 0 ? list.Model[list.DropRow].Name : "nenhuma");
+            return true;
+        }
+
+        static void RaiseDrag(string method, DragEventArgs e)
+        {
+            typeof(Control).GetMethod(method, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                .Invoke(_form.RightPane.List, new object[] { e });
+        }
+
+        static Control Focused()
+        {
+            IntPtr h = GetFocus();
+            return h == IntPtr.Zero ? null : Control.FromChildHandle(h);
+        }
+
+        static string Describe(Control c)
+        {
+            return c == null ? "(nada em foco)" : c.GetType().Name;
+        }
+
+        // Uma tecla com Alt/Ctrl/Shift ("alt+left", "ctrl+r", "esc") no controle em foco, pelo mesmo caminho do laço de
+        // mensagens (PreProcessMessage, depois o próprio controle), com os modificadores só no estado desta thread.
+        static string PressKey(string spec)
+        {
+            bool alt = false, ctrl = false, shift = false;
+            Keys key = Keys.None;
+            foreach (string part in spec.ToLowerInvariant().Split('+'))
+            {
+                if (part == "alt") alt = true;
+                else if (part == "ctrl") ctrl = true;
+                else if (part == "shift") shift = true;
+                else if (part == "esc") key = Keys.Escape;
+                else
+                    try { key = (Keys)Enum.Parse(typeof(Keys), part, true); }
+                    catch (ArgumentException) { return "(tecla desconhecida)"; }
+            }
+            Control c = Focused();
+            if (c == null || key == Keys.None) return "(nada em foco)";
+            var state = new byte[256];
+            GetKeyboardState(state);
+            var old = (byte[])state.Clone();
+            if (alt) state[0x12] = 0x80;
+            if (ctrl) state[0x11] = 0x80;
+            if (shift) state[0x10] = 0x80;
+            SetKeyboardState(state);
+            try
+            {
+                int id = alt ? 0x104 /*WM_SYSKEYDOWN*/ : 0x100 /*WM_KEYDOWN*/;
+                IntPtr lp = (IntPtr)(alt ? (1 | (1 << 29)) : 1);
+                Message m = Message.Create(c.Handle, id, (IntPtr)(int)key, lp);
+                if (c.PreProcessControlMessage(ref m) == PreProcessControlState.MessageProcessed)
+                    return "em " + Describe(c) + ", tratada por ProcessCmdKey";
+                SendMessageW(c.Handle, (uint)id, (UIntPtr)(uint)key, lp);
+                return "em " + Describe(c) + ", entregue ao controle";
+            }
+            finally { SetKeyboardState(old); }
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr GetFocus();
+        [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] s);
+        [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+
+        static string EditState(Pane p)
+        {
+            return "pasta=" + p.CurrentPath + " caixa=" + (p.Renaming ? "\"" + p.EditText + "\" em " + p.EditBounds : "fechada") +
+                " cabeçalho até " + p.List.HeaderBottom;
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint m, UIntPtr w, IntPtr l);
+
+        static void After(int ms, Action a)
+        {
+            var t = new Timer { Interval = ms };
+            t.Tick += delegate { t.Dispose(); a(); };
+            t.Start();
+        }
+
+        // Foto de uma janela, gravada fora da thread da interface. done(null) quando gravou, ou o erro; na thread da
+        // interface.
+        static void SaveShot(Form w, string file, Action<string> done)
+        {
+            Bitmap bmp;
+            try
+            {
+                w.Update();
+                bmp = new Bitmap(w.Width, w.Height);
+                w.DrawToBitmap(bmp, new Rectangle(Point.Empty, w.Size));
+            }
+            catch (Exception ex) { done("não foi possível capturar: " + ex.Message); return; }
+            string full = Path.GetFullPath(file);
+            _savingShots++;
+            Starter.Shared.Run(delegate
+            {
+                string error = null;
+                try { using (bmp) bmp.Save(full, ImageFormat.Png); }
+                catch (Exception ex) { error = "a foto não foi salva em " + full + ": " + ex.Message; }
+                try { _form.BeginInvoke((Action)delegate { _savingShots--; done(error); }); }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        static int _savingShots;
+
+        // Alt+Enter no item em foco. Fora da thread da interface: acha a janela, espera a thread que a pediu já ter tido
+        // tempo de acabar, confere se ela ainda responde, tira a foto e fecha.
+        static void Properties(string file, Action next)
+        {
+            Item it = _form.LeftPane.List.FocusedItemOrNull;
+            string name = it == null ? null : (it.Name ?? Path.GetFileName(it.Path));
+            Commands.Properties(_form);
+            IntPtr main = _form.Handle;
+            string full = Path.GetFullPath(file);
+            Starter.Shared.Run(delegate
+            {
+                string line;
+                IntPtr w = IntPtr.Zero;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (name != null && w == IntPtr.Zero && clock.ElapsedMilliseconds < 10000)
+                {
+                    w = FindOwnWindow(main, name);
+                    if (w == IntPtr.Zero) System.Threading.Thread.Sleep(100);
+                }
+                if (w == IntPtr.Zero) line = "nenhuma janela de propriedades apareceu (" + (Commands.LastMessage ?? "sem mensagem") + ")";
+                else
+                {
+                    System.Threading.Thread.Sleep(4000);   // a thread do comando já teria acabado, se não tratasse as mensagens
+                    UIntPtr r;
+                    bool alive = IsWindow(w) && SendMessageTimeoutW(w, 0 /*WM_NULL*/, UIntPtr.Zero, IntPtr.Zero, 2 /*ABORTIFHUNG*/, 2000, out r) != IntPtr.Zero;
+                    string shot = alive ? CaptureNative(w, full) : "sem foto";
+                    PostMessageW(w, 0x10 /*WM_CLOSE*/, UIntPtr.Zero, IntPtr.Zero);
+                    var closing = System.Diagnostics.Stopwatch.StartNew();
+                    while (IsWindow(w) && closing.ElapsedMilliseconds < 5000) System.Threading.Thread.Sleep(100);
+                    line = (Commands.LastShellInfo ?? "?") + "; " + (alive ? "respondendo 4 s depois" : "NÃO responde 4 s depois") +
+                        "; " + shot + "; " + (IsWindow(w) ? "NÃO fechou" : "fechou");
+                }
+                try { _form.BeginInvoke((Action)delegate { Out("properties: " + line); next(); }); }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        static IntPtr FindOwnWindow(IntPtr main, string name)
+        {
+            uint pid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint wp;
+                GetWindowThreadProcessId(h, out wp);
+                if (wp != pid || h == main || !IsWindowVisible(h)) return true;
+                var sb = new System.Text.StringBuilder(512);
+                GetWindowTextW(h, sb, sb.Capacity);
+                if (sb.ToString().IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) return true;
+                found = h;
+                return false;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        static string CaptureNative(IntPtr w, string file)
+        {
+            try
+            {
+                RECT r;
+                GetWindowRect(w, out r);
+                using (var bmp = new Bitmap(Math.Max(1, r.Right - r.Left), Math.Max(1, r.Bottom - r.Top)))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        try { PrintWindow(w, hdc, 2 /*PW_RENDERFULLCONTENT*/); }
+                        finally { g.ReleaseHdc(hdc); }
+                    }
+                    bmp.Save(file, ImageFormat.Png);
+                }
+                return "foto em " + file;
+            }
+            catch (Exception ex) { return "foto falhou: " + ex.Message; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc f, IntPtr l);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
+        [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, UIntPtr w, IntPtr l, uint flags, uint ms, out UIntPtr r);
+        [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, UIntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+
+        // Espera o que o comando disparou: as operações dele, a fila ociosa (fora da thread da interface) e a releitura
+        // dos dois painéis.
+        static volatile string _startLine;
+        static System.Diagnostics.Stopwatch _moveClock;   // F6: do comando até a fila e os painéis assentarem
+
+        // Mede o início do trabalho: quanto o comando levou, quando entrou em Running e quando o primeiro byte foi gravado.
+        // Uma thread à parte olha o Snapshot a cada milissegundo, sem tocar na interface.
+        static void WatchStart(Job job, System.Diagnostics.Stopwatch start, long called)
+        {
+            var t = new System.Threading.Thread(delegate ()
+            {
+                long running = -1, first = -1;
+                while (start.ElapsedMilliseconds < 120000)
+                {
+                    JobProgress p = job.Snapshot();
+                    if (running < 0 && p.State != JobState.Queued) running = start.ElapsedMilliseconds;
+                    if (p.BytesDone > 0 || p.Copied > 0) { first = start.ElapsedMilliseconds; break; }
+                    if (p.State == JobState.Finished || p.State == JobState.Cancelled) break;
+                    System.Threading.Thread.Sleep(1);
+                }
+                _startLine = "início: comando " + called + " ms, Running " + running + " ms, primeiro byte " + first + " ms";
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static void WaitSettled(System.Diagnostics.Stopwatch clock, Action then)
+        {
+            var poll = new Timer { Interval = PollMs };
+            poll.Tick += delegate
+            {
+                if (clock.ElapsedMilliseconds > CommandTimeoutMs)
+                {
+                    poll.Dispose();
+                    Fail("tempo esgotado esperando o comando terminar");
+                    Finish();
+                    return;
+                }
+                if (Commands.Busy) return;
+                poll.Stop();
+                Starter.Shared.Run(delegate
+                {
+                    bool idle = CopyQueue.Instance.WaitIdle(CommandTimeoutMs);
+                    try
+                    {
+                        _form.BeginInvoke((Action)delegate
+                        {
+                            if (!idle || Commands.Busy) { poll.Start(); return; }   // algo novo começou nesse meio-tempo
+                            poll.Dispose();
+                            _onBothLoaded = then;
+                            _waitLeft = _waitRight = true;
+                            _form.LeftPane.Reload();
+                            _form.RightPane.Reload();
+                        });
+                    }
+                    catch (InvalidOperationException) { }
+                });
+            };
+            poll.Start();
+        }
+
+        static void BothLoaded()
+        {
+            if (_waitLeft || _waitRight || _onBothLoaded == null) return;
+            Action a = _onBothLoaded;
+            _onBothLoaded = null;
+            a();
+        }
+
+        // ------------------------------------------------------------ foto e saída
+
+        static void TakeShot()
+        {
+            Bitmap bmp;
+            try
+            {
+                _form.Update();
+                bmp = new Bitmap(_form.Width, _form.Height);
+                _form.DrawToBitmap(bmp, new Rectangle(Point.Empty, _form.Size));
+            }
+            catch (Exception ex)
+            {
+                Fail("não foi possível capturar a janela: " + ex.Message);
+                Finish();
+                return;
+            }
+            string file = ShotFile;
+            // gravar no disco fica fora da thread da interface
+            Starter.Shared.Run(delegate
+            {
+                string error = null;
+                try
+                {
+                    using (bmp)
+                    {
+                        if (!Directory.Exists(Path.GetDirectoryName(file))) error = "a pasta não existe";
+                        else bmp.Save(file, ImageFormat.Png);
+                    }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                try
+                {
+                    _form.BeginInvoke((Action)delegate
+                    {
+                        if (error != null) Fail("a foto não foi salva em " + file + ": " + error);
+                        Finish();
+                    });
+                }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        static void Finish()
+        {
+            if (_finished) return;
+            _finished = true;
+            if (!Exit || _form.IsDisposed) return;
+            if (CloseRules.AskText(Commands.CloseInventory()) != null)
+            {
+                // ninguém para responder às perguntas de fechar (em andamento, pendências, o prazo): o condutor responde
+                // que sim, até a janela fechar, para um roteiro nunca ficar preso
+                Out("fim: há algo em andamento ou pendente; respondendo às perguntas de fechar");
+                AnswerCloseQuestions();
+            }
+            _form.Close();
+        }
+
+        static void AnswerCloseQuestions()
+        {
+            After(500, delegate
+            {
+                if (_form.IsDisposed) return;
+                Form dlg = OpenDialog();
+                if (dlg != null && dlg.Text == CloseRules.Title)
+                {
+                    Out("fim: pergunta \"" + dlg.Text + "\" respondida com o botão de sair");
+                    dlg.DialogResult = DialogResult.OK;
+                }
+                AnswerCloseQuestions();
+            });
+        }
+
+        [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int std);
+
+        // Programa de janela: sem a saída redirecionada, escreve no console de quem chamou.
+        static void Console(int std)
+        {
+            IntPtr h = GetStdHandle(std);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) AttachConsole(-1);
+        }
+
+        static void Out(string line)
+        {
+            try
+            {
+                Console(-11);
+                System.Console.Out.WriteLine(line);
+                System.Console.Out.Flush();
+            }
+            catch (Exception) { }
+        }
+
+        static bool Fail(string reason)
+        {
+            ExitCode = 1;
+            try
+            {
+                Console(-12);
+                System.Console.Error.WriteLine("PathGridDev: " + reason);
+            }
+            catch (Exception) { }
+            return false;
+        }
+    }
+}
+#endif
