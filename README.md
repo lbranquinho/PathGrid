@@ -17,12 +17,17 @@ administrador, em `%LocalAppData%\Programs\PathGrid`; cria o atalho no menu Inic
 Aplicativos instalados.
 
 - **Atualizar:** rodar um instalador mais novo por cima. Se o PathGrid estiver aberto, o instalador pede que ele feche
-  (como o X da janela) e espera até 15 s; com cópia em andamento o programa pergunta antes, e nada é encerrado à força.
+  (pelo canal do próprio programa; numa versão antiga, como o X da janela) e espera até 15 s; com cópia em andamento o programa pergunta antes, e nada é encerrado à força.
 - **Desinstalar:** por Aplicativos instalados, ou `PathGrid.exe /uninstall`. Pergunta se mantém as configurações. Um
   arquivo que o dono tenha posto na pasta do programa não é apagado.
 - **Sem janelas:** `PathGridSetup.exe /quiet` e `PathGrid.exe /uninstall /quiet` (mantém as configurações); o código de
   saída 0 quer dizer que deu certo.
 - O instalador não é assinado: o Windows pode mostrar o aviso do SmartScreen ao abrir um arquivo baixado.
+
+## Um processo só
+
+Abrir o PathGrid com ele já aberto não cria outra janela: a que existe vem para a frente. `PathGrid.exe C:\Pasta` faz o
+painel ativo dela ir para a pasta (de um arquivo, para a pasta dele). A versão `dev` não segue essa regra.
 
 ## Compilar
 
@@ -53,7 +58,7 @@ As configurações ficam em `%APPDATA%\PathGrid` (`settings.json` e `logs\`). A 
 
 ## O que ainda não tem
 
-- Instância única, segundo plano e repetir como administrador.
+- Segundo plano e repetir como administrador.
 - Opção de ser o gerenciador de arquivos padrão do Windows.
 - Celulares (MTP).
 - Abas.

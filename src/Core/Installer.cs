@@ -130,8 +130,10 @@ namespace PathGrid.Core
         public static bool AskToClose(string exe, int waitMs)
         {
             List<Process> open = Running(exe);
-            foreach (Process pr in open)
-                try { pr.CloseMainWindow(); } catch (Exception) { }
+            // pelo canal do programa (vale também com a janela escondida); uma versão antiga, sem canal, recebe o X
+            if (!SingleInstance.Send(SingleInstance.DefaultName, SingleInstance.Close, "", Tuning.InstancePipeReadMs))
+                foreach (Process pr in open)
+                    try { pr.CloseMainWindow(); } catch (Exception) { }
             Stopwatch clock = Stopwatch.StartNew();
             bool all = true;
             foreach (Process pr in open)

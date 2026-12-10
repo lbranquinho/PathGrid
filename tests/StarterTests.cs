@@ -118,6 +118,7 @@ namespace PathGrid.Tests
                 { @"Core\Transfer.cs", 1 },    // thread da passada
                 { @"Core\RecycleBin.cs", 1 },  // thread da passada
                 { @"Core\StaQueue.cs", 1 },    // iniciada pelo Starter.Serial
+                { @"Core\SingleInstance.cs", 1 },   // o canal entre processos: uma vez, quando a janela aparece
                 { @"Shell\Icons.cs", 1 },      // uma vez, na primeira pintura
                 { @"UI\Commands.cs", 1 },      // OnSta: iniciada pelo Starter.Serial
             };

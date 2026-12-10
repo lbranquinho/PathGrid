@@ -243,6 +243,19 @@ namespace PathGrid.UI
             RightPane.Navigate(StartRight ?? "");
         }
 
+        // Outro processo do programa pediu (instância única): traz a janela para a frente e, se veio uma pasta, o painel
+        // ativo navega para ela. Na thread da interface.
+        public void OpenFromOutside(string path)
+        {
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE */);
+            Activate();
+            SetForegroundWindow(Handle);
+            if (!string.IsNullOrEmpty(path)) _active.Navigate(path);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
