@@ -9,6 +9,7 @@ namespace PathGrid.App
         [STAThread]
         static int Main(string[] args)
         {
+            if (Uninstall.Asked(args)) return Uninstall.Run(args);
 #if DEV
             if (!DevDriver.Parse(args)) return 1;
 #endif

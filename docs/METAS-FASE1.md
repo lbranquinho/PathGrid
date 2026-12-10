@@ -50,7 +50,21 @@ As regras abaixo foram conferidas só com aparelho simulado, pelos testes `Job_C
 | Pasta de rede | M1, M3, M4, M5, M2 com o servidor lento ou fora do ar | seção 12, casos 4 e 6; seção 9, caso 6 |
 | Celular (MTP) | a fase 1 não copia de ou para celular; só a M1 cita celulares e não foi medida | seção 6, caso 16 (a janela não trava) |
 
-Nenhuma dessas medições foi feita: não havia nenhum desses aparelhos ligado a este computador.
+Só uma dessas medições foi feita, e pela metade (ver abaixo): o disco USB externo. As outras continuam sem aparelho.
+
+### Disco USB externo (SSD em `G:`, 10/12)
+
+4 arquivos de 1 GB, de `E:` (NVMe interno) para o SSD externo. Nas duas portas testadas o Windows negociou uma ligação **USB 2**, então o que limita é o cabo ou a porta, não o programa; a medição em USB 3 continua faltando.
+
+| Porta | PathGrid | `robocopy /J` | Explorer |
+|---|---|---|---|
+| USB-C | 103,42 s (40 MB/s) | 103,66 s (40 MB/s) | 99,00 s (41 MB/s) |
+| a porta usada antes | 38 MB/s | 38 MB/s | 39 MB/s |
+
+- M3 (pelo menos 95% do `robocopy /J`): **atingida nesta ligação** (100%). O Explorer ficou uns 4% à frente; a 40 MB/s os três estão no teto do USB 2.
+- M1 (primeiro byte): 39,7 ms.
+- Conferir cópia: passou.
+- Não medido neste disco: M4 (10.000 arquivos pequenos), M5, M2 durante a cópia e o cabo puxado no meio.
 
 ## O que mudou no motor (versão `c332656`)
 
@@ -333,6 +347,20 @@ Correções da revisão, rodada 1 (10/12, 12:45 a 13:30, mesmo computador e mét
 - **Achar um caminho na lista** (renomear, caixa de edição): 14 a 16 ms com 100.000 itens; agora 1 a 2 ms.
 - **A etapa "cadeado da fila"** (`BlockPool.Trim` dentro do cadeado da `CopyQueue`) nunca apareceu numa travada nem passou de 20 ms no registro de desenvolvimento de 10/12 desde as 7:55 (10.035 linhas, 207 travadas registradas, inclusive as de 2 a 4 s do mover antes da correção; nenhuma com ela).
 - Passada final repetida: abertura 101 a 120 ms em 6 de 15; clique no cabeçalho 0 a 1 ms; cópia de 20.000 à vista, primeiro byte 71 a 78 ms, releituras do destino de 2 a 13 ms.
+
+### M2, marcar milhares de linhas (10/12, à tarde)
+
+Pasta com 20.000 arquivos vazios, 10.000 deles `*.txt`; versão de desenvolvimento, 2 rodadas cada.
+
+| Caso | Antes | Depois |
+|---|---|---|
+| Selecionar por padrão 10.000 linhas | 354 ms | 274 a 279 ms |
+| Clique no cabeçalho com 10.000 selecionados | 348 a 367 ms | 273 a 298 ms |
+| Selecionar por padrão quando casa a lista inteira (20.000) | — | 11 ms |
+
+- **Causa achada:** cada linha que muda de estado custa cerca de 26 µs dentro do controle de lista do Windows, e esse tempo é o aviso de acessibilidade (`NotifyWinEvent`) que o controle manda quando algum programa da máquina pede esses avisos; nesta máquina havia quem pedisse (`IsWinEventHookInstalled` deu verdadeiro para os cinco eventos conferidos). Ler o estado de uma linha, ou marcar uma que já está marcada, custa 1 µs. Não foi medido numa máquina sem ninguém pedindo avisos.
+- **O que mudou:** o painel deixou de tratar o aviso de cada linha (34 para 26 µs por linha) e a seleção por padrão passou a marcar o lado menor (tudo numa mensagem, depois desmarca o que não casa).
+- **Continua acima de 100 ms** a partir de umas 3.800 linhas mudando de estado de uma vez. Tirar isso pede outra coisa: marcar em fatias entre mensagens (com os comandos esperando a seleção ficar pronta) ou o programa guardar a seleção por conta própria. Nenhuma das duas foi feita.
 
 ### Tempo até a janela (referência; a meta M6 é da fase 2)
 

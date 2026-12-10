@@ -8,6 +8,7 @@ namespace PathGrid.Core
     public static class FavoriteRules
     {
         public const string TextAlready = "Esta pasta já está nos favoritos.";
+        public const string TextUnread = "As configurações não puderam ser lidas; os favoritos não foram alterados. Tente de novo.";
         public const string TextNoFolder = "Abra uma pasta para adicioná-la aos favoritos.";
 
         // A forma guardada: raiz de unidade com a barra ("D:\"), o resto sem a barra do fim.

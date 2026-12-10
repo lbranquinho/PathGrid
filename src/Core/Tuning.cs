@@ -39,6 +39,7 @@ namespace PathGrid.Core
         public const int SpeedWindowMs = 3000;   // janela da velocidade "de agora"
         public const int SpeedSlotMs = 100;      // fatias em que a janela é guardada (SpeedWindowMs é múltiplo)
         public const long LogMaxBytes = 2L * 1024 * 1024;   // acima disto o registro vira .old
+        public const int InstallCloseWaitMs = 15000;   // instalar ou desinstalar: quanto esperar o programa aberto fechar depois do pedido
         public const int SettingsRetryMs = 50;   // settings.json preso por outro programa: espera antes da segunda leitura
         // Lista de arquivos
         public const int ListRedrawMs = 100;          // durante a listagem, no máximo um redesenho a cada tanto

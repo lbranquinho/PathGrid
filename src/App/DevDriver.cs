@@ -513,8 +513,10 @@ namespace PathGrid.App
                     return true;
                 case "selecionar":
                     // troca a seleção do painel esquerdo (para enfileirar outra cópia com copy&)
+                    var selClock = System.Diagnostics.Stopwatch.StartNew();
                     left.List.SelectMatching(arg);
-                    Out("selecionar: " + arg + "; " + left.Selection.Count + " selecionados");
+                    double selTook = selClock.Elapsed.TotalMilliseconds;
+                    Out("selecionar: " + arg + "; " + left.Selection.Count + " selecionados; " + selTook.ToString("0") + " ms");
                     next();
                     return true;
                 case "aguardar":

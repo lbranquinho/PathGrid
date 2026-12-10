@@ -156,16 +156,21 @@ namespace PathGrid.UI
                 {
                     UiTrace.Begin("seleção (" + kept + " de " + n + ")");
                     // cada linha marcada custa uma mensagem ao controle (~35 µs): marca o lado menor
-                    if (allSelected) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
-                    else if (kept > n / 2)
+                    _bulk = true;
+                    try
                     {
-                        SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
-                        for (int i = 0; i < n; i++)
-                            if (!selNames.Contains(now[i].Name ?? "")) SetState(i, 0, LVIS_SELECTED);
+                        if (allSelected) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                        else if (kept > n / 2)
+                        {
+                            SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                            for (int i = 0; i < n; i++)
+                                if (!selNames.Contains(now[i].Name ?? "")) SetState(i, 0, LVIS_SELECTED);
+                        }
+                        else if (kept > 0)
+                            for (int i = 0; i < n; i++)
+                                if (selNames.Contains(now[i].Name ?? "")) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
                     }
-                    else if (kept > 0)
-                        for (int i = 0; i < n; i++)
-                            if (selNames.Contains(now[i].Name ?? "")) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
+                    finally { _bulk = false; }
                     UiTrace.End();
                     UiTrace.Begin("foco e rolagem");
                     if (focus >= 0)
@@ -183,6 +188,7 @@ namespace PathGrid.UI
                 EndUpdate();
                 UiTrace.End();
             }
+            OnSelectedIndexChanged(EventArgs.Empty);   // os avisos linha a linha foram calados: um só, com a seleção pronta
             FitColumns();
             Invalidate();
             InvalidateHeader();
@@ -360,8 +366,28 @@ namespace PathGrid.UI
             for (int i = 0; i < _shown.Length; i++)
                 if (re.IsMatch(_shown[i].Name ?? "")) hits.Add(i);
             if (hits.Count == 0) return;
-            if (hits.Count == _shown.Length) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
-            else foreach (int i in hits) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
+            BeginUpdate();
+            _bulk = true;
+            try
+            {
+                if (hits.Count == _shown.Length) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                else if (hits.Count > _shown.Length / 2)
+                {
+                    // marca o lado menor: tudo numa mensagem, depois desmarca o que não casa
+                    SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                    int h = 0;
+                    for (int i = 0; i < _shown.Length; i++)
+                        if (h < hits.Count && hits[h] == i) h++;
+                        else SetState(i, 0, LVIS_SELECTED);
+                }
+                else foreach (int i in hits) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
+            }
+            finally
+            {
+                _bulk = false;
+                EndUpdate();
+            }
+            OnSelectedIndexChanged(EventArgs.Empty);   // um aviso só, no lugar de um por linha
             FocusOn(hits[0], false);
         }
 
@@ -915,6 +941,12 @@ namespace PathGrid.UI
             if (m.Msg == WM_REFLECT_NOTIFY)
             {
                 var hdr = (NMHDR)Marshal.PtrToStructure(m.LParam, typeof(NMHDR));
+                // marcando muitas linhas de uma vez: o aviso de cada uma custaria mais que a marcação; quem marca avisa no fim
+                if (_bulk && (hdr.code == LVN_ITEMCHANGING || hdr.code == LVN_ITEMCHANGED || hdr.code == LVN_ODSTATECHANGED))
+                {
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
                 if (hdr.code == NM_CUSTOMDRAW && hdr.hwndFrom == Handle)
                 {
                     var cd = (NMCUSTOMDRAW)Marshal.PtrToStructure(m.LParam, typeof(NMCUSTOMDRAW));
@@ -1006,6 +1038,12 @@ namespace PathGrid.UI
         }
 
         const int WM_REFLECT_NOTIFY = 0x2000 + 0x004E, NM_CUSTOMDRAW = -12;
+        const int LVN_ITEMCHANGING = -100, LVN_ITEMCHANGED = -101, LVN_ODSTATECHANGED = -115;
+        // true enquanto muitas linhas são marcadas de uma vez. Cada marcação custa uns 26 µs dentro do controle do Windows
+        // quando outros programas pedem avisos de acessibilidade (medido em 10/12: NotifyWinEvent), e isso não dá para
+        // evitar daqui; o que dá é não tratar o aviso de cada linha (34 -> 26 µs) e marcar sempre o lado menor.
+        bool _bulk;
+        internal bool Bulk { get { return _bulk; } }
         const int LVM_GETITEMCOUNT = 0x1000 + 4, LVM_INSERTITEMW = 0x1000 + 77, LVM_DELETEITEM = 0x1000 + 8;
         const int CDDS_PREPAINT = 1, CDDS_POSTPAINT = 2, CDRF_NOTIFYPOSTPAINT = 0x10;
 

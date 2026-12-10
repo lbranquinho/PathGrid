@@ -10,6 +10,20 @@ drive, cartão de memória, disco USB, disco mecânico, pasta de rede e celular 
 
 Feito em C# 5 para o .NET Framework 4.8, que já vem no Windows 10 e 11. Não precisa instalar nada para compilar.
 
+## Instalar
+
+`PathGridSetup.exe` é um arquivo só, com o programa dentro. Instala para o usuário atual, sem pedir senha de
+administrador, em `%LocalAppData%\Programs\PathGrid`; cria o atalho no menu Iniciar e a entrada em Configurações >
+Aplicativos instalados.
+
+- **Atualizar:** rodar um instalador mais novo por cima. Se o PathGrid estiver aberto, o instalador pede que ele feche
+  (como o X da janela) e espera até 15 s; com cópia em andamento o programa pergunta antes, e nada é encerrado à força.
+- **Desinstalar:** por Aplicativos instalados, ou `PathGrid.exe /uninstall`. Pergunta se mantém as configurações. Um
+  arquivo que o dono tenha posto na pasta do programa não é apagado.
+- **Sem janelas:** `PathGridSetup.exe /quiet` e `PathGrid.exe /uninstall /quiet` (mantém as configurações); o código de
+  saída 0 quer dizer que deu certo.
+- O instalador não é assinado: o Windows pode mostrar o aviso do SmartScreen ao abrir um arquivo baixado.
+
 ## Compilar
 
 Na pasta do projeto, no Prompt de Comando ou no PowerShell:
@@ -19,6 +33,7 @@ cmd /c .\build.cmd          bin\PathGrid.exe
 cmd /c .\build.cmd test     compila e roda os testes automáticos (bin\PathGridTests.exe)
 cmd /c .\build.cmd dev      bin\PathGridDev.exe, com o condutor de teste e o vigia da interface
 cmd /c .\build.cmd bench    bin\PathGridBench.exe, o medidor de velocidade de cópia
+cmd /c .\build.cmd setup    bin\PathGrid.exe e o instalador bin\PathGridSetup.exe
 ```
 
 As configurações ficam em `%APPDATA%\PathGrid` (`settings.json` e `logs\`). A versão `dev` usa `bin\dev-settings`.
@@ -36,9 +51,9 @@ As configurações ficam em `%APPDATA%\PathGrid` (`settings.json` e `logs\`). A 
 - Desenho: `docs\superpowers\specs\2026-12-09-pathgrid-design.md`
 - Plano da fase 1: `docs\superpowers\plans\2026-12-09-pathgrid-fase1.md`
 
-## O que a fase 1 ainda não tem
+## O que ainda não tem
 
-- Instalador.
+- Instância única, segundo plano e repetir como administrador.
 - Opção de ser o gerenciador de arquivos padrão do Windows.
 - Celulares (MTP).
 - Abas.

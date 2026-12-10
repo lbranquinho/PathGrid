@@ -22,6 +22,7 @@ namespace PathGrid.UI
         static bool _verifyDefault;
         static ConflictPolicy _conflictDefault = ConflictPolicy.AskAtEnd;
         static List<string> _favorites = new List<string>();
+        static bool _favoritesUnread;   // as configurações não abriram: a lista em memória não é a que está gravada
 
         static MainForm _form;
         static int _uiThread = -1;
@@ -58,6 +59,7 @@ namespace PathGrid.UI
             _verifyDefault = CommandRules.ParseVerify(Settings.Get("verifyDefault", ""));
             _conflictDefault = CommandRules.ParsePolicy(Settings.Get("conflictDefault", ""));
             _favorites = FavoriteRules.Clean(Settings.GetList("favorites"));
+            _favoritesUnread = !Settings.Recover();
             CopyQueue.Instance.Changed += OnQueueChanged;
             UndoStack.Instance.Settled += OnUndoSettled;
         }
@@ -735,6 +737,7 @@ namespace PathGrid.UI
         {
             Pane p = f.Active;
             string message;
+            if (!FavoritesKnown(f)) return;
             List<string> next = FavoriteRules.Add(_favorites, p.CurrentPath, p.Navigating, out message);
             if (next != null) SaveFavorites(next);
             Say(f, message);
@@ -743,10 +746,26 @@ namespace PathGrid.UI
         public static void RemoveFavorite(MainForm f, string path)
         {
             string message;
+            if (!FavoritesKnown(f)) return;
             List<string> next = FavoriteRules.Remove(_favorites, path, out message);
             if (next == null) return;
             SaveFavorites(next);
             Say(f, message);
+        }
+
+        // Se as configurações não abriram quando a janela foi criada, a lista em memória partiu do vazio: gravá-la apagaria
+        // os favoritos salvos. Lê de novo agora; se ainda não abrir, não muda nada e avisa.
+        static bool FavoritesKnown(MainForm f)
+        {
+            if (!_favoritesUnread) return true;
+            if (!Settings.Recover())
+            {
+                Say(f, FavoriteRules.TextUnread);
+                return false;
+            }
+            _favorites = FavoriteRules.Clean(Settings.GetList("favorites"));
+            _favoritesUnread = false;
+            return true;
         }
 
         static void SaveFavorites(List<string> list)

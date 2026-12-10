@@ -4,6 +4,7 @@ rem   build.cmd        compila bin\PathGrid.exe
 rem   build.cmd test   compila e roda bin\PathGridTests.exe
 rem   build.cmd dev    compila bin\PathGridDev.exe (com /define:DEV)
 rem   build.cmd bench  compila bin\PathGridBench.exe
+rem   build.cmd setup  compila bin\PathGrid.exe e o instalador bin\PathGridSetup.exe (com o programa dentro)
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
@@ -18,10 +19,16 @@ set CORE_REFS=/r:System.dll /r:System.Core.dll /r:"%FW%\System.Web.Extensions.dl
 if /i "%1"=="test" goto :test
 if /i "%1"=="dev" goto :dev
 if /i "%1"=="bench" goto :bench
+set SETUP=0
+if /i "%1"=="setup" set SETUP=1
 
 "%CSC%" %OPTS% %REFS% /target:winexe /out:bin\PathGrid.exe /win32manifest:app.manifest /win32icon:assets\pathgrid.ico /resource:assets\pathgrid.ico,pathgrid.ico /recurse:src\*.cs
 if errorlevel 1 exit /b 1
 echo OK: bin\PathGrid.exe
+if "%SETUP%"=="0" exit /b 0
+"%CSC%" %OPTS% %REFS% /target:winexe /out:bin\PathGridSetup.exe /win32manifest:app.manifest /win32icon:assets\pathgrid.ico /resource:bin\PathGrid.exe,PathGrid.exe /recurse:src\Core\*.cs src\App\AssemblyInfo.cs /recurse:tools\setup\*.cs
+if errorlevel 1 exit /b 1
+echo OK: bin\PathGridSetup.exe
 exit /b 0
 
 :dev
@@ -31,7 +38,7 @@ echo OK: bin\PathGridDev.exe
 exit /b 0
 
 :test
-"%CSC%" %OPTS% %CORE_REFS% /target:exe /out:bin\PathGridTests.exe /recurse:src\Core\*.cs /recurse:tests\*.cs
+"%CSC%" %OPTS% %CORE_REFS% /target:exe /out:bin\PathGridTests.exe /win32manifest:app.manifest /recurse:src\Core\*.cs /recurse:tests\*.cs
 if errorlevel 1 exit /b 1
 bin\PathGridTests.exe %2 %3 %4
 exit /b %errorlevel%

@@ -379,7 +379,7 @@ só USB 3; o bit 0 dos sinalizadores da consulta V2 é que indica USB 3, e `UsbS
 
 ## 13. Limites conhecidos
 
-- Caminhos com 260 caracteres ou mais: sem Lixeira, não abrem pela lista e ficam com o ícone genérico.
+- Caminhos com 260 caracteres ou mais: sem Lixeira, não abrem pela lista e ficam com o ícone genérico. A atualização automática da pasta passou a valer também neles (o programa é marcado como .NET 4.8 em `src\Core\TargetInfo.cs`; conferido pelo teste `Settings_LongPath_DotNetAcceptsOver260`, não ao vivo numa pasta longa).
 - A ordem por nome é a ordem natural do próprio programa; pontuação pode ordenar diferente do Explorer.
 - `Enviar para`, `Copiar para pasta...`, `Mover para pasta...` e `Mover para o OneDrive`, no menu de botão direito, são
   feitos pelo próprio Windows, fora da fila e do desfazer do programa.

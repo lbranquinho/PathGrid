@@ -172,6 +172,48 @@ namespace PathGrid.Tests
 
         // O arquivo preso por outro programa nas duas tentativas da leitura: a primeira mudança não grava um arquivo só com
         // ela por cima do bom. Quando ele volta a abrir, o que mudou entra por cima do que estava no disco.
+        // Recover: com o arquivo preso diz que não leu; solto, carrega o que estava gravado sem perder o que mudou no meio.
+        public static void Settings_Recover_LoadsSavedListAfterFailedRead()
+        {
+            string d = StTemp();
+            try
+            {
+                Settings.SetList("favorites", new List<string> { @"D:\Fotos", @"D:\Docs" });
+                string f = Path.Combine(d, "settings.json");
+                Settings.Dir = d;   // descarta a memória
+                using (new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    T.Eq(0, Settings.GetList("favorites").Count, "sem ler: lista vazia");
+                    T.True(!Settings.Recover(), "ainda preso: não leu");
+                    Settings.Set("theme", "dark");
+                }
+                T.True(Settings.Recover(), "solto: leu");
+                T.Eq(2, Settings.GetList("favorites").Count, "a lista gravada voltou");
+                T.Eq("dark", Settings.Get("theme", "x"), "a mudança feita sem ler ficou");
+                T.True(Settings.Recover(), "já lido: continua verdadeiro");
+            }
+            finally { Settings.Dir = null; }
+        }
+
+        // O programa é marcado como .NET 4.8: a biblioteca do .NET aceita caminhos acima de 260 caracteres. Sem a marca
+        // (src\Core\TargetInfo.cs), o vigia de pasta e as configurações recusariam esses caminhos.
+        public static void Settings_LongPath_DotNetAcceptsOver260()
+        {
+            string d = StTemp();
+            try
+            {
+                string deep = d;
+                while (deep.Length < 300) deep = Path.Combine(deep, new string('p', 40));
+                Directory.CreateDirectory(deep);
+                string f = Path.Combine(deep, "a.txt");
+                File.WriteAllText(f, "x");
+                T.True(f.Length > 260, "o caminho passa de 260: " + f.Length);
+                T.Eq("x", File.ReadAllText(f), "lê o arquivo no caminho longo");
+                using (var w = new FileSystemWatcher(deep)) { w.EnableRaisingEvents = true; }
+            }
+            finally { Settings.Dir = null; try { Directory.Delete(d, true); } catch (Exception) { } }
+        }
+
         public static void Settings_ReadLocked_DoesNotWipeFile()
         {
             string d = StTemp();

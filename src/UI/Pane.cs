@@ -801,6 +801,18 @@ namespace PathGrid.UI
             _editor.Bounds = new Rectangle(r.X - pad, r.Y + 1, Math.Max(Theme.S(120), r.Width + pad), Math.Max(0, r.Height - 2));
         }
 
+        // Enquanto a lista marca muitas linhas de uma vez, cada marcação manda um aviso (WM_NOTIFY) para cá, que o
+        // WinForms devolveria à lista: o vaivém custa mais que a marcação. A lista avisa uma vez no fim.
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x004E && _list != null && _list.Bulk && System.Runtime.InteropServices.Marshal.ReadIntPtr(m.LParam) == _list.Handle)
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
         // ------------------------------------------------------------ atualização automática
 
         // O vigia de uma pasta. Aberto na thread de trabalho antes de listar, para nada que mude durante a listagem se

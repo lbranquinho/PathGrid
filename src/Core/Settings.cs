@@ -94,6 +94,24 @@ namespace PathGrid.Core
             if (failure != null) Log.Error("Settings", failure);
         }
 
+        // O arquivo existia e não pôde ser lido: o que Get devolve são os padrões, não o que o dono gravou. Quem vai
+        // gravar uma lista por cima da que está no arquivo (favoritos) confere antes, para não trocar a lista salva
+        // por uma que partiu do vazio. Tenta ler de novo; true quando o conteúdo de verdade está carregado.
+        public static bool Recover()
+        {
+            lock (Sync)
+            {
+                Dictionary<string, object> data = Load();
+                if (!_loadFailed) return true;
+                Dictionary<string, object> disk = ReadFile();
+                if (disk == null) return false;
+                foreach (KeyValuePair<string, object> kv in data) disk[kv.Key] = kv.Value;   // o que mudou nesse meio-tempo vale
+                _data = disk;
+                _loadFailed = false;
+                return true;
+            }
+        }
+
         // Chamar com Sync tomado.
         static Dictionary<string, object> Load()
         {
