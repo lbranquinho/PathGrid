@@ -429,6 +429,59 @@ namespace PathGrid.Tests
             T.Eq(1, inDst, "só o arquivo final na pasta");
         }
 
+        // O nome da sobra não basta: se naquele nome há agora outro arquivo, a nova tentativa não o apaga, e o aviso fica.
+        public static void Close_DeadDevice_LeftoverNameTakenByAnotherFile_NotDeleted()
+        {
+            MemLocation m = QuMem();
+            m.UniqueTemps = true;
+            var q = new CopyQueue();
+            m.AddFile(@"C:\src\a.bin", IoBytes(1000, 3), QuTime);
+            m.AddDir(@"F:\dst");
+            Job j = q.Enqueue(new JobSpec { Kind = JobKind.Copy, Source = m, Dest = m, SourcePaths = new List<string> { @"C:\src\a.bin" }, DestDir = @"F:\dst" });
+            string left;
+            byte[] other = IoBytes(50, 9);
+            try
+            {
+                QuUntil(() => j.Writing.Count == 1, "a gravação começou");
+                m.SetOffline(@"F:\", true);
+                m.WriteGate.Set();
+                QuUntil(() => QuState(j) == JobState.WaitingDevice, "esperando o dispositivo");
+                left = j.TempsLeft[0];
+                m.AddFile(left, other, QuTime);   // outro arquivo passa a ocupar o nome da sobra
+            }
+            finally { m.SetOffline(@"F:\", false); m.WriteGate.Set(); }
+            QuUntil(() => QuState(j) == JobState.Finished, "o dispositivo voltou e a cópia terminou");
+            QuDrain(q, m);
+            QuFinished(j, "terminou");
+            T.True(m.Stat(@"F:\dst\a.bin") != null, "o arquivo chegou");
+            T.True(IoSame(other, m.Read(left)), "o arquivo que tomou o nome da sobra não foi apagado");
+            T.Eq(left, string.Join("|", j.TempsLeft), "o aviso continua");
+        }
+
+        // Mover entre discos: se depois de lida a origem foi trocada por outro arquivo, o substituto não é apagado.
+        public static void Close_MoveAcrossDisks_SourceReplacedMeanwhile_SubstituteStays()
+        {
+            MemLocation m = QuMem();
+            var q = new CopyQueue();
+            byte[] original = IoBytes(1000, 3), substitute = IoBytes(1000, 4);
+            m.AddFile(@"C:\src\a.bin", original, QuTime);
+            m.AddDir(@"F:\dst");
+            Job j = q.Enqueue(new JobSpec { Kind = JobKind.Move, Source = m, Dest = m, SourcePaths = new List<string> { @"C:\src\a.bin" }, DestDir = @"F:\dst" });
+            try
+            {
+                QuUntil(() => j.Writing.Count == 1, "a origem já foi aberta e a gravação começou");
+                m.AddFile(@"C:\src\a.bin", substitute, QuTime);   // mesmo nome, tamanho e data; outro arquivo
+            }
+            finally { m.WriteGate.Set(); }
+            QuDrain(q, m);
+            T.Eq(JobState.Finished, QuState(j), "terminou");
+            T.True(IoSame(substitute, m.Read(@"C:\src\a.bin")), "o substituto continua na origem");
+            T.True(m.Stat(@"F:\dst\a.bin") != null, "a cópia do que foi lido chegou");
+            IList<ItemError> errors = j.PendingErrors;
+            T.Eq(1, errors.Count, "um erro: a origem ficou");
+            T.True(errors[0].Message.Contains("outro arquivo"), "diz por quê: " + errors[0].Message);
+        }
+
         // A regra do gravador de disco: "não encontrado" só é "apagado" quando não houve handle a tentar.
         public static void Close_NotFoundAfterHandleFailure_IsNotDeleted()
         {

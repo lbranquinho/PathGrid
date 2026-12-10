@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 namespace PathGrid.Core
 {
     // O sistema de arquivos de verdade. Caminhos de entrada e de saída ficam na forma visível; só as chamadas nativas usam o prefixo longo.
-    public sealed class FsLocation : ILocation
+    public sealed class FsLocation : ILocation, IIdentityDelete, ITempAnnouncer
     {
         public static readonly FsLocation Instance = new FsLocation();
 
@@ -88,76 +88,39 @@ namespace PathGrid.Core
         public void DeletePermanent(string path, Action checkpoint, Action<string> deleted)
         {
             if (PathUtil.Parent(path) == "") throw new IOException("Não é possível apagar a raiz de uma unidade. (" + path + ")");
-            uint attrs, tag;
-            if (!ReadNow(path, out attrs, out tag)) return;
-            // Um arquivo só sai numa chamada única, sem pausa no meio: não há o que prender.
-            if ((attrs & Native.FILE_ATTRIBUTE_DIRECTORY) == 0 || tag != 0)
-            {
-                DeleteEntry(path, attrs, tag, checkpoint, deleted);
-                return;
-            }
-            // Uma pasta pode levar tempo e ser pausada. Enquanto isso, o caminho até ela precisa continuar levando ao
-            // mesmo lugar: as pastas acima ficam abertas sem FILE_SHARE_DELETE (ninguém as renomeia nem apaga), e a
-            // pasta de verdade onde o item está é conferida de novo, de tempos em tempos e depois de cada pausa. Isso
-            // pega o que um handle não segura: junção redirecionada no lugar, unidade de subst ou de rede trocada.
-            string parent = PathUtil.Parent(path);
-            string place = PlaceOf(parent);
-            if (place == null) throw new IOException(TextPlaceUnknown + " (" + parent + ")");
-            List<SafeFileHandle> ancestors = HoldAncestors(path);
-            try
-            {
-                int last = Environment.TickCount;
-                Action safeCheckpoint = delegate
-                {
-                    if (checkpoint != null) checkpoint();
-                    if (unchecked(Environment.TickCount - last) < Tuning.PlaceRecheckMs) return;
-                    SamePlace(parent, place);
-                    last = Environment.TickCount;
-                };
-                SamePlace(parent, place);   // depois de prender: nada mudou entre olhar e prender
-                if (ReadNow(path, out attrs, out tag)) DeleteEntry(path, attrs, tag, safeCheckpoint, deleted);
-            }
-            finally
-            {
-                for (int i = ancestors.Count - 1; i >= 0; i--) ancestors[i].Dispose();
-            }
+            FsDelete.Delete(path, null, checkpoint, deleted);
         }
 
-        const string TextPlaceUnknown = "Não foi possível confirmar onde a pasta fica; nada foi apagado.";
-        const string TextPlaceChanged = "O caminho passou a levar a outro lugar durante a exclusão; nada mais foi apagado.";
-
-        // Onde a pasta fica de verdade, seguindo junções e unidades: a identidade dela e, no sistema de arquivos que
-        // não informa identidade, o caminho final. null: não deu para saber.
-        string PlaceOf(string dir)
+        // ---- apagar conferindo (IIdentityDelete) ----
+        public bool DeleteIfSame(string path, string id, long size)
         {
-            string id = FileId(dir);
-            if (id != null) return "id:" + id;
-            string real = RealPath(dir);
-            return real == null ? null : "path:" + real.ToUpperInvariant();
+            if (PathUtil.Parent(path) == "") throw new IOException("Não é possível apagar a raiz de uma unidade. (" + path + ")");
+            return FsDelete.DeleteIfSame(path, id, size);
         }
 
-        void SamePlace(string dir, string place)
+        public string DeletePlace(string dir)
         {
-            string now = PlaceOf(dir);
-            if (now == null) throw new IOException(TextPlaceUnknown.Replace("nada foi", "nada mais foi") + " (" + dir + ")");
-            if (!string.Equals(now, place, StringComparison.Ordinal)) throw new IOException(TextPlaceChanged + " (" + dir + ")");
+            try { return FsDelete.Place(dir); }
+            catch (Exception) { return null; }
         }
 
-        // As pastas acima do item, abertas até o fim. Com direito de listar e sem FILE_SHARE_DELETE, o Windows recusa
-        // renomear ou apagar cada uma delas (um handle só de atributos não entra nessa conta). A que não deixar abrir
-        // assim fica só conferida por SamePlace.
-        static List<SafeFileHandle> HoldAncestors(string path)
+        public void DeletePermanent(string path, string place, Action checkpoint, Action<string> deleted)
         {
-            var handles = new List<SafeFileHandle>();
-            for (string p = PathUtil.Parent(path); p != ""; p = PathUtil.Parent(p))
-            {
-                SafeFileHandle h = Native.CreateFileW(LP(p), Native.FILE_LIST_DIRECTORY | Native.FILE_READ_ATTRIBUTES,
-                    Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING,
-                    Native.FILE_FLAG_BACKUP_SEMANTICS | Native.FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-                if (h.IsInvalid) h.Dispose();
-                else handles.Add(h);
-            }
-            return handles;
+            if (PathUtil.Parent(path) == "") throw new IOException("Não é possível apagar a raiz de uma unidade. (" + path + ")");
+            FsDelete.Delete(path, place, checkpoint, deleted);
+        }
+
+        // A identidade pelo handle, no formato de FileId. null: o sistema de arquivos não informa o índice.
+        internal static string IdOf(SafeFileHandle h)
+        {
+            Native.BY_HANDLE_FILE_INFORMATION info;
+            return Native.GetFileInformationByHandle(h, out info) ? IdOf(info) : null;
+        }
+
+        internal static string IdOf(Native.BY_HANDLE_FILE_INFORMATION info)
+        {
+            if (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) return null;
+            return info.dwVolumeSerialNumber.ToString("X8") + ":" + info.nFileIndexHigh.ToString("X8") + info.nFileIndexLow.ToString("X8");
         }
 
         // Atributos e marca de reparse lidos agora. false: o item não existe mais.
@@ -214,8 +177,7 @@ namespace PathGrid.Core
                     Native.BY_HANDLE_FILE_INFORMATION info;
                     if (!Native.GetFileInformationByHandle(h, out info)) return null;
                     // Há sistemas de arquivos de rede que não informam o índice: sem ele não há identidade.
-                    if (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) return null;
-                    return info.dwVolumeSerialNumber.ToString("X8") + ":" + info.nFileIndexHigh.ToString("X8") + info.nFileIndexLow.ToString("X8");
+                    return IdOf(info);
                 }
             }
             catch (Exception) { return null; }
@@ -248,111 +210,6 @@ namespace PathGrid.Core
             catch (Exception) { return null; }
         }
 
-        // deleted só é chamado para o que esta chamada de fato apagou (o que já tinha sumido não conta).
-        static void DeleteEntry(string path, uint attrs, uint tag, Action checkpoint, Action<string> deleted)
-        {
-            string lp = LP(path);
-            if ((attrs & Native.FILE_ATTRIBUTE_DIRECTORY) == 0)
-            {
-                ClearReadOnly(lp, attrs, path);
-                if (Native.DeleteFileW(lp)) Deleted(deleted, path);
-                else ThrowUnlessGone(path);
-                return;
-            }
-
-            if (MayDescend(attrs, tag))
-            {
-                if (DeleteHeldDir(path, lp, checkpoint, deleted)) return;
-                // Entre a leitura e a abertura virou outra coisa (link, arquivo): decide de novo com o que é agora.
-                if (!ReadNow(path, out attrs, out tag)) return;
-                if ((attrs & Native.FILE_ATTRIBUTE_DIRECTORY) != 0 && MayDescend(attrs, tag))
-                    throw new IOException("A pasta mudou durante a exclusão. (" + path + ")");
-                DeleteEntry(path, attrs, tag, checkpoint, deleted);
-                return;
-            }
-
-            // Link de pasta: remove só o link. O atributo só é mexido se o link recusar sair por estar somente leitura.
-            if (Native.RemoveDirectoryW(lp))
-            {
-                Deleted(deleted, path);
-                return;
-            }
-            int code = Marshal.GetLastWin32Error();
-            if (code == Native.ERROR_FILE_NOT_FOUND || code == Native.ERROR_PATH_NOT_FOUND) return;
-            if (code != Native.ERROR_ACCESS_DENIED || (attrs & Native.FILE_ATTRIBUTE_READONLY) == 0) throw Native.Error(code, path);
-            ClearReadOnly(lp, attrs, path);
-            if (Native.RemoveDirectoryW(lp)) Deleted(deleted, path);
-            else ThrowUnlessGone(path);
-        }
-
-        // A pasta é aberta sem FILE_SHARE_DELETE e fica aberta enquanto o que há nela sai (pausas incluídas): ninguém a
-        // renomeia nem põe um link no lugar dela, e os caminhos dos filhos, que passam por ela, continuam levando a ela.
-        // Apagar os filhos não precisa desse compartilhamento. O handle abre o próprio item (OPEN_REPARSE_POINT) e é ele que
-        // diz se é pasta e não link; no fim ela sai pelo próprio handle, então o que estiver no lugar dela não é tocado.
-        // false: aberto, não é uma pasta que se percorre (virou link ou arquivo); nada foi mexido.
-        static bool DeleteHeldDir(string path, string lp, Action checkpoint, Action<string> deleted)
-        {
-            using (SafeFileHandle h = Native.CreateFileW(lp, Native.DELETE | Native.FILE_READ_ATTRIBUTES,
-                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING,
-                Native.FILE_FLAG_BACKUP_SEMANTICS | Native.FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
-            {
-                if (h.IsInvalid)
-                {
-                    int code = Marshal.GetLastWin32Error();
-                    if (code == Native.ERROR_SHARING_VIOLATION)
-                        throw new IOException("A pasta está em uso por outro programa. (" + path + ")", unchecked((int)0x80070020));
-                    if (GoneAtOpen(code, path)) return true;   // sumiu: nada a fazer
-                }
-                Native.FILE_ATTRIBUTE_TAG_INFO info;
-                if (!Native.GetFileInformationByHandleEx(h, Native.FileAttributeTagInfo, out info, Marshal.SizeOf(typeof(Native.FILE_ATTRIBUTE_TAG_INFO))))
-                    throw Native.LastError(path);
-                uint attrs = info.FileAttributes;
-                uint tag = (attrs & Native.FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? info.ReparseTag : 0;
-                if ((attrs & Native.FILE_ATTRIBUTE_DIRECTORY) == 0 || !MayDescend(attrs, tag)) return false;
-
-                ClearReadOnly(lp, attrs, path);
-                try
-                {
-                    // Presa, ela não some: um "não encontrada" aqui é a unidade que saiu, e vai como erro.
-                    var names = new List<string>();
-                    Enumerate(path, CancellationToken.None, delegate(Native.WIN32_FIND_DATAW d) { names.Add(d.cFileName); });
-                    foreach (string name in names)
-                    {
-                        if (checkpoint != null) checkpoint();   // pausa e cancelamento entre um item e outro
-                        // Relido agora, não o da listagem: durante uma pausa uma subpasta pode ter virado junção, e uma
-                        // junção nunca é percorrida.
-                        string child = PathUtil.Combine(path, name);
-                        uint ca, ct;
-                        if (ReadNow(child, out ca, out ct)) DeleteEntry(child, ca, ct, checkpoint, deleted);
-                    }
-                    RemoveByHandle(h, path);
-                }
-                catch
-                {
-                    // Parou dentro dela (cancelada ou com erro): a pasta volta a ser somente leitura, se era.
-                    if ((attrs & Native.FILE_ATTRIBUTE_READONLY) != 0) Native.SetFileAttributesW(lp, attrs & AttrMask.Settable);
-                    throw;
-                }
-            }
-            Deleted(deleted, path);   // sai quando o último handle fecha
-            return true;
-        }
-
-        // Sai do nome na hora (POSIX), mesmo que outro programa a tenha aberta compartilhando a exclusão (uma janela, um
-        // vigia, o antivírus); senão ela ficaria "exclusão pendente" com o nome, e a pasta de cima não sairia por não
-        // estar vazia. Onde o sistema de arquivos não aceita, vale a exclusão comum, no fechar do último handle.
-        static void RemoveByHandle(SafeFileHandle h, string path)
-        {
-            uint flags = Native.FILE_DISPOSITION_FLAG_DELETE | Native.FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-                | Native.FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
-            if (Native.SetFileInformationByHandle(h, Native.FileDispositionInfoEx, ref flags, 4)) return;
-            int code = Marshal.GetLastWin32Error();
-            if (code != Native.ERROR_INVALID_PARAMETER && code != Native.ERROR_NOT_SUPPORTED && code != Native.ERROR_INVALID_FUNCTION)
-                throw Native.Error(code, path);
-            byte remove = 1;
-            if (!Native.SetFileInformationByHandle(h, Native.FileDispositionInfo, ref remove, 1)) throw Native.LastError(path);
-        }
-
         // A pasta não abriu. true: não existe mais, com a unidade no ar. "Não encontrada" com a unidade fora do ar, ou
         // qualquer outro erro, lança: a unidade que saiu vai pelo caminho de unidade fora do ar, não como "já sumiu".
         internal static bool GoneAtOpen(int code, string path)
@@ -360,19 +217,6 @@ namespace PathGrid.Core
             bool notFound = code == Native.ERROR_FILE_NOT_FOUND || code == Native.ERROR_PATH_NOT_FOUND;
             if (notFound && Instance.IsOnline(path)) return true;
             throw Native.Error(code, path);
-        }
-
-        static void Deleted(Action<string> deleted, string path)
-        {
-            if (deleted != null) deleted(path);
-        }
-
-        // Só entra em pasta comum ou em reparse que não seja apelido (ex.: marcador de nuvem).
-        // Junção, link simbólico e qualquer outro "name surrogate" nunca são percorridos; marca desconhecida também não.
-        static bool MayDescend(uint attrs, uint tag)
-        {
-            if ((attrs & Native.FILE_ATTRIBUTE_REPARSE_POINT) == 0) return true;
-            return tag != 0 && (tag & 0x20000000) == 0;
         }
 
         internal static void ClearReadOnly(string lp, uint attrs, string path)
@@ -433,7 +277,12 @@ namespace PathGrid.Core
 
         public IWriter OpenWrite(string finalPath, long sizeHint)
         {
-            return FsWriter.Open(finalPath, sizeHint >= Tuning.LargeFile);
+            return FsWriter.Open(finalPath, sizeHint >= Tuning.LargeFile, null);
+        }
+
+        public IWriter OpenWrite(string finalPath, long sizeHint, Action<string> reserving)
+        {
+            return FsWriter.Open(finalPath, sizeHint >= Tuning.LargeFile, reserving);
         }
 
         // ---- Lixeira e dispositivo ----

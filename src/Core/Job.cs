@@ -84,6 +84,8 @@ namespace PathGrid.Core
         const string TextOldAside = " O arquivo antigo ficou com o nome ";
         const string TextOldLeft = "Movido, mas o arquivo antigo ficou ao lado com o nome ";
         const string TextSourceLeft = "Copiado, mas não foi possível apagar a origem: ";
+        const string TextSourceChanged = "no lugar dela há agora outro arquivo, ou ela mudou depois de copiada.";
+        const string TextPlaceUnknown = "Não foi possível confirmar onde a pasta fica; nada foi apagado.";
         const int DiskFull = unchecked((int)0x80070070), HandleDiskFull = unchecked((int)0x80070027);
         const int NotSameDevice = unchecked((int)0x80070011), DirNotEmpty = unchecked((int)0x80070091);
 
@@ -104,7 +106,13 @@ namespace PathGrid.Core
         readonly List<string> _writing = new List<string>();   // destinos com o temporário aberto agora (ver Writing)
         readonly Dictionary<string, string> _writingTemps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         readonly List<string> _tempsLeft = new List<string>();  // temporários que nem o Abort conseguiu apagar (ver TempsLeft)
-        readonly Dictionary<string, List<string>> _leftByDest = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);   // os mesmos, por destino
+        // Os mesmos, por destino, cada um com a identidade que o gravador leu ao criá-lo (null: desconhecida).
+        readonly Dictionary<string, List<KeyValuePair<string, string>>> _leftByDest = new Dictionary<string, List<KeyValuePair<string, string>>>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, string> _writingIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // destino -> identidade do temporário aberto
+        // Mover entre volumes: a identidade do arquivo lido, das origens que não saíram (para a nova tentativa).
+        readonly Dictionary<string, string> _sourceIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Excluir de vez: onde cada pasta de origem ficava de verdade quando o trabalho a viu pela primeira vez.
+        readonly Dictionary<string, string> _deletePlaces = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         List<ScanRoot> _work = new List<ScanRoot>();   // raízes à espera da próxima passada
         List<ItemError> _sourcesLeft = new List<ItemError>();   // mover: cópias completas cuja origem falta apagar
         List<ItemError> _dirsLeft = new List<ItemError>();      // mover: pastas da origem que esvaziaram e não saíram
@@ -241,15 +249,18 @@ namespace PathGrid.Core
             lock (_sync)
             {
                 _tempsLeft.Remove(temp);
-                foreach (List<string> list in _leftByDest.Values) list.Remove(temp);
+                foreach (List<KeyValuePair<string, string>> list in _leftByDest.Values)
+                    list.RemoveAll(x => string.Equals(x.Key, temp, StringComparison.OrdinalIgnoreCase));
                 if (!left) return;
                 _tempsLeft.Add(temp);
                 foreach (KeyValuePair<string, string> w in _writingTemps)
                     if (string.Equals(w.Value, temp, StringComparison.OrdinalIgnoreCase))
                     {
-                        List<string> list;
-                        if (!_leftByDest.TryGetValue(w.Key, out list)) _leftByDest[w.Key] = list = new List<string>();
-                        list.Add(temp);
+                        List<KeyValuePair<string, string>> list;
+                        if (!_leftByDest.TryGetValue(w.Key, out list)) _leftByDest[w.Key] = list = new List<KeyValuePair<string, string>>();
+                        string id;
+                        _writingIds.TryGetValue(w.Key, out id);
+                        list.Add(new KeyValuePair<string, string>(temp, id));
                         break;
                     }
             }
@@ -257,34 +268,64 @@ namespace PathGrid.Core
 
         // Antes de gravar de novo o mesmo destino: apaga os temporários que este trabalho deixou nele quando o
         // dispositivo sumiu. Cada tentativa abre um nome novo, e sem isto um pen drive instável juntaria uma sobra por
-        // tentativa. Só toca em nomes que este trabalho criou; o que não sair continua no aviso.
+        // tentativa. O nome não basta: só sai o arquivo que ainda tem a identidade lida quando este trabalho o criou.
+        // Sem identidade, com outro arquivo naquele nome, ou se não sair, nada é tocado e o aviso continua.
         void ClearLeftTemps(string dest)
         {
-            List<string> temps;
+            var same = _spec.Dest as IIdentityDelete;
+            if (same == null) return;
+            List<KeyValuePair<string, string>> temps;
             lock (_sync)
             {
-                List<string> list;
+                List<KeyValuePair<string, string>> list;
                 if (!_leftByDest.TryGetValue(dest, out list) || list.Count == 0) return;
-                temps = new List<string>(list);
+                temps = new List<KeyValuePair<string, string>>(list);
             }
-            try
+            foreach (KeyValuePair<string, string> temp in temps)
             {
-                if (_spec.Dest.Stat(PathUtil.Parent(dest)) == null) return;   // a pasta não responde: não dá para saber
-                foreach (string temp in temps)
+                if (temp.Value == null) continue;
+                try
                 {
-                    _spec.Dest.DeletePermanent(temp);
-                    OnTemp(temp, false);
+                    if (same.DeleteIfSame(temp.Key, temp.Value, -1)) OnTemp(temp.Key, false);
                 }
+                catch (Exception) { }   // a cópia segue; a sobra continua avisada
             }
-            catch (Exception) { }   // a cópia segue; a sobra continua avisada
         }
 
-        void OnWriting(string finalPath, string tempPath)
+        // Mover entre volumes: apaga a origem só se ela ainda é o arquivo que foi lido (a mesma identidade, com o tamanho
+        // copiado). Um arquivo posto no lugar dela depois da cópia fica. Sem identidade (o local não informa), vale o caminho.
+        void DeleteSource(string path, string id, long size)
+        {
+            var same = _spec.Source as IIdentityDelete;
+            if (same == null || id == null)
+            {
+                _spec.Source.DeletePermanent(path);
+                return;
+            }
+            if (!same.DeleteIfSame(path, id, size)) throw new IOException(TextSourceChanged);
+        }
+
+        // Excluir de vez: a pasta do item tem de continuar onde estava quando o trabalho a viu pela primeira vez. Guardado
+        // por pasta, vale para todas as raízes dela e atravessa pausas e novas tentativas.
+        string DeletePlaceFor(IIdentityDelete placed, string path)
+        {
+            string parent = PathUtil.Parent(path), place;
+            lock (_deletePlaces)
+                if (_deletePlaces.TryGetValue(parent, out place)) return place;
+            place = placed.DeletePlace(parent);
+            if (place == null) throw new IOException(TextPlaceUnknown);
+            lock (_deletePlaces) _deletePlaces[parent] = place;
+            return place;
+        }
+
+        // Chega com o nome antes de o temporário existir (id null) e de novo com a identidade depois de criado.
+        void OnWriting(string finalPath, string tempPath, string id)
         {
             lock (_sync)
             {
                 if (!_writing.Contains(finalPath)) _writing.Add(finalPath);
                 _writingTemps[finalPath] = tempPath;
+                _writingIds[finalPath] = id;
             }
         }
 
@@ -859,7 +900,10 @@ namespace PathGrid.Core
                     bool same = !now.IsDir && now.Size == was.Size && now.ModifiedUtc == was.ModifiedUtc
                         && there != null && !there.IsDir && there.Size == copy.Size && there.ModifiedUtc == copy.ModifiedUtc;
                     if (!same) return;
-                    _spec.Source.DeletePermanent(was.Path);
+                    string id;
+                    lock (_sync) _sourceIds.TryGetValue(was.Path, out id);
+                    DeleteSource(was.Path, id, was.Size);
+                    lock (_sync) _sourceIds.Remove(was.Path);
                     removed = true;
                 });
                 if (failure != null)
@@ -1056,7 +1100,15 @@ namespace PathGrid.Core
         {
             if (DestInsideByText(root)) return TextInside;
             if (root.FileOnly) return null;
-            lock (_aboveDest) return DestInsideByIdLocked(root);
+            // "Não deu para confirmar" com um dispositivo fora do ar não é resposta: espera ele voltar e pergunta de
+            // novo (a cópia não segue sem a conferência). Com os dois no ar, vale como recusa.
+            string why = null;
+            Exception failure = Attempt(root.SourcePath, PathUtil.Parent(root.DestPath), delegate
+            {
+                lock (_aboveDest) why = DestInsideByIdLocked(root);
+                if (why == TextRelationUnknown) throw new IOException(TextRelationUnknown);
+            });
+            return failure != null ? TextRelationUnknown : why;
         }
 
         bool DestInsideByText(ScanRoot root)
@@ -1108,8 +1160,8 @@ namespace PathGrid.Core
             string source = _spec.Source.FileId(root.SourcePath);
             if (source != null && above.Contains(source)) return TextInside;
             if (complete && source != null) return null;
-            // Provedores diferentes (celular e disco, por exemplo): só a identidade poderia ligar um ao outro.
-            if (!SameLocation) return null;
+            // Provedores diferentes ainda podem apontar para o mesmo armazenamento: sem identidade, os caminhos de
+            // verdade decidem também entre eles, e sem os dois não se presume que sejam independentes.
 
             // Sem identidade completa: os caminhos de verdade decidem. A pasta de destino pode ainda não existir; a
             // primeira que existe acima dela responde por ela (o que falta criar fica dentro dessa). Se nenhuma existe,
@@ -1121,20 +1173,27 @@ namespace PathGrid.Core
                 for (string p = destDir; p != "" && anchor == null; p = PathUtil.Parent(p))
                     if (_spec.Dest.Stat(p) != null) anchor = p;
             }
-            catch (Exception) { return null; }
-            if (anchor == null) return null;
+            catch (Exception) { return UnknownUnlessNotFolder(root); }
+            // Nenhuma pasta acima do destino existe: com o dispositivo no ar, o destino não está dentro de nada que
+            // exista. Com ele fora do ar não se sabe (quem chama espera e pergunta de novo).
+            if (anchor == null) return _spec.Dest.IsOnline(destDir) ? null : UnknownUnlessNotFolder(root);
             string sourceReal = _spec.Source.RealPath(root.SourcePath);
             string destReal = _spec.Dest.RealPath(anchor);
             if (sourceReal != null && destReal != null)
                 return PathUtil.IsSameOrInside(destReal, sourceReal) ? TextInside : null;
-            // Nada provado. Bloqueia só o caso que pode crescer sem fim: a origem é uma pasta que está lá. Origem que
-            // sumiu ou que é arquivo segue adiante, e o percurso diz o que houve com ela.
+            return UnknownUnlessNotFolder(root);
+        }
+
+        // A verificação antecipada também passa por aqui antes do Scanner saber se a raiz é arquivo ou pasta. Só uma
+        // pasta pode crescer recursivamente; se nem o tipo da origem puder ser lido, não se autoriza a operação.
+        string UnknownUnlessNotFolder(ScanRoot root)
+        {
             try
             {
                 Item item = _spec.Source.Stat(root.SourcePath);
                 return item != null && item.IsDir ? TextRelationUnknown : null;
             }
-            catch (Exception) { return null; }
+            catch (Exception) { return TextRelationUnknown; }
         }
 
         // As raízes sem as repetidas e sem as que estão dentro de outra raiz do mesmo trabalho: essas vão com ela.
@@ -1400,11 +1459,13 @@ namespace PathGrid.Core
             // até se saber se a origem saiu mesmo.
             Journal made = move ? new Journal(null, _spec.Dest) : _journal;
             long written;
+            string sourceId = null;
             ClearLeftTemps(dest);
             try
             {
                 written = Transfer.CopyFile(_spec.Source, source, _spec.Dest, dest, decision == Decision.Replace, _spec.Verify, move,
-                    _gate, _ct, onBytes, made, _readAhead, OnTemp, OnWriting);
+                    _gate, _ct, onBytes, made, _readAhead, OnTemp, OnWriting,
+                    move ? delegate(string id) { sourceId = id; } : (Action<string>)null);
             }
             catch
             {
@@ -1419,6 +1480,7 @@ namespace PathGrid.Core
                 {
                     _writing.Remove(dest);
                     _writingTemps.Remove(dest);
+                    _writingIds.Remove(dest);
                 }
             }
             Interlocked.Increment(ref _copied);
@@ -1429,8 +1491,13 @@ namespace PathGrid.Core
             // Daqui em diante nada lança nem olha o cancelamento: a entrada da cópia não pode se perder.
             JournalEntry copy = made.Entries[0];
             Exception stayed = null;
-            try { _spec.Source.DeletePermanent(source.Path); }
+            try { DeleteSource(source.Path, sourceId, written); }
             catch (Exception ex) { stayed = ex; }
+            lock (_sync)
+            {
+                if (stayed == null || sourceId == null) _sourceIds.Remove(source.Path);
+                else _sourceIds[source.Path] = sourceId;
+            }
             if (stayed == null)
             {
                 _journal.Add(new JournalEntry
@@ -1936,11 +2003,14 @@ namespace PathGrid.Core
                 {
                     failure = Attempt(path, null, delegate
                     {
-                        _spec.Source.DeletePermanent(path, Checkpoint, delegate
+                        Action<string> gone = delegate
                         {
                             started = true;
                             Interlocked.Increment(ref _purged);
-                        });
+                        };
+                        var placed = _spec.Source as IIdentityDelete;
+                        if (placed != null) placed.DeletePermanent(path, DeletePlaceFor(placed, path), Checkpoint, gone);
+                        else _spec.Source.DeletePermanent(path, Checkpoint, gone);
                     });
                 }
                 catch (OperationCanceledException)

@@ -38,7 +38,8 @@ namespace PathGrid.Core
         // ficou no disco porque nem o Abort conseguiu apagá-lo (dispositivo que sumiu); false quando saiu ou virou o final.
         public static long CopyFile(ILocation src, Item item, ILocation dst, string destPath, bool replaceExisting, bool verify, bool durable,
                                     PauseGate gate, CancellationToken ct, Action<int> onBytes, Journal journal, bool readAhead = false,
-                                     Action<string, bool> onTemp = null, Action<string, string> onWriting = null)
+                                     Action<string, bool> onTemp = null, Action<string, string, string> onWriting = null,
+                                     Action<string> onSourceId = null)
         {
             Checkpoint(gate, ct);
             IReader reader = null;
@@ -47,10 +48,28 @@ namespace PathGrid.Core
             try
             {
                 reader = src.OpenRead(item.Path, item.Size, false, readAhead);
-                writer = dst.OpenWrite(destPath, item.Size);
+                if (onSourceId != null)
+                {
+                    var opened = reader as IIdentified;
+                    try { onSourceId(opened == null ? null : opened.Id); }
+                    catch (Exception) { }
+                }
+                // onWriting(destino, temporário, identidade): onde o gravador escolhe o nome na hora, o nome chega antes
+                // de o arquivo existir (identidade null), e de novo com a identidade depois de criado.
+                var announcer = dst as ITempAnnouncer;
+                if (announcer != null && onWriting != null)
+                    writer = announcer.OpenWrite(destPath, item.Size, delegate(string temp)
+                    {
+                        try { onWriting(destPath, temp, null); }
+                        catch (Exception) { }
+                    });
+                else writer = dst.OpenWrite(destPath, item.Size);
                 if (onWriting != null)
-                    try { onWriting(destPath, writer.TempPath); }
+                {
+                    var made = writer as IIdentified;
+                    try { onWriting(destPath, writer.TempPath, made == null ? null : made.Id); }
                     catch (Exception) { }   // instrumentação do fechamento não pode interromper a cópia
+                }
                 XxHash64 hash = verify ? new XxHash64() : null;
 
                 // item.Size só escolhe o caminho (um link simbólico informa 0): quem diz onde o arquivo acaba é o leitor.

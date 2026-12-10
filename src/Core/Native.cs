@@ -261,6 +261,43 @@ namespace PathGrid.Core
         public static extern bool SetFileInformationByHandle(SafeFileHandle hFile, int fileInformationClass,
             ref uint lpFileInformation, int dwBufferSize);
 
+        // Listagem de pasta pelo handle (FileIdBothDirectoryInfo): buffer de quem chama
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetFileInformationByHandleEx(SafeFileHandle hFile, int fileInformationClass,
+            IntPtr lpFileInformation, int dwBufferSize);
+
+        // Abrir um item pelo nome a partir do handle da pasta que o contém (o Win32 não tem essa chamada).
+        [StructLayout(LayoutKind.Sequential)]
+        public struct UNICODE_STRING
+        {
+            public ushort Length, MaximumLength;   // em bytes
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct OBJECT_ATTRIBUTES
+        {
+            public int Length;
+            public IntPtr RootDirectory, ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor, SecurityQualityOfService;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct IO_STATUS_BLOCK
+        {
+            public IntPtr Status, Information;
+        }
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtCreateFile(out IntPtr handle, uint desiredAccess, ref OBJECT_ATTRIBUTES objectAttributes,
+            out IO_STATUS_BLOCK ioStatusBlock, IntPtr allocationSize, uint fileAttributes, uint shareAccess, uint createDisposition,
+            uint createOptions, IntPtr eaBuffer, uint eaLength);
+
+        [DllImport("ntdll.dll")]
+        public static extern int RtlNtStatusToDosError(int status);
+
         // FileRenameInfo (estrutura de tamanho variável, montada por quem chama)
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

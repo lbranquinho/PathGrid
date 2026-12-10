@@ -397,19 +397,27 @@ só USB 3; o bit 0 dos sinalizadores da consulta V2 é que indica USB 3, e `UsbS
 - Um temporário num dispositivo que sumiu no meio da gravação (pen drive puxado, ou que parou de responder) não pode
   ser apagado na hora: ele volta com o pen drive. A linha da fila e os detalhes avisam "Ficou um arquivo temporário em
   <caminho>; pode apagá-lo.", e o registro guarda o caminho. Se o mesmo trabalho tentar de novo quando o dispositivo
-  voltar, ele apaga antes a sobra que ele mesmo deixou e o aviso sai. Outra cópia do mesmo arquivo para o mesmo lugar
-  reserva um nome novo e não toca em temporário que não é dela.
+  voltar, ele apaga antes a sobra que ele mesmo deixou e o aviso sai; só apaga se o arquivo naquele nome ainda tiver a
+  identidade lida quando foi criado (se outro arquivo tomou o nome, ou se o dispositivo não informa identidade, nada é
+  apagado e o aviso continua). Outra cópia do mesmo arquivo para o mesmo lugar reserva um nome novo e não toca em
+  temporário que não é dela. O nome do temporário é registrado antes de o arquivo ser criado: sair no meio nunca deixa
+  um temporário sem o caminho no aviso e no registro.
 - Uma janela de Propriedades do Windows aberta antes de fechar o PathGrid fecha junto quando o processo sai (ela
   roda dentro dele). Depois de pedir para fechar, `Alt+Enter` não abre outra.
 - Um dispositivo que ignora o cancelamento do Windows segura a janela até o dono escolher `Sair assim mesmo`.
-- Exclusão definitiva de uma pasta: enquanto ela roda ou está pausada, as pastas acima dela ficam presas (o Windows
-  recusa renomeá-las ou apagá-las), e a cada 100 ms e depois de cada pausa o programa confere se o caminho ainda leva
-  à mesma pasta de verdade. Isso pega junção trocada ou redirecionada, unidade de `subst` e unidade de rede mapeada
-  apontadas para outro lugar: a exclusão para com "O caminho passou a levar a outro lugar durante a exclusão; nada mais
-  foi apagado." Se o lugar não informa nem identidade nem caminho final, a exclusão da pasta não começa. Limite: entre
-  uma conferência e a seguinte (até 100 ms) uma troca dessas ainda pode fazer alguns itens serem procurados no lugar
-  novo; não troque esses links com uma exclusão definitiva rodando por eles. Uma pasta acima que não deixa abrir para
-  listar não fica presa, só conferida. A exclusão de um arquivo solto é uma chamada só e não prende nada.
+- Exclusão definitiva (arquivo, link ou pasta): o caminho é lido uma vez, para abrir a pasta onde o item está; dali em
+  diante cada item é aberto pelo nome a partir da pasta que o contém e sai pelo próprio handle. Trocar uma junção, uma
+  unidade de `subst` ou de rede, ou renomear uma pasta de cima, durante a exclusão ou numa pausa, não desvia nada: sai
+  o que estava na pasta aberta no começo. A pasta onde o item está e cada pasta percorrida ficam presas enquanto isso
+  (o Windows recusa renomeá-las ou apagá-las). Num trabalho com vários itens, o lugar de verdade de cada pasta é
+  guardado quando o trabalho a vê pela primeira vez; se depois o caminho levar a outro lugar, os itens que faltam dali
+  não são apagados ("O caminho passou a levar a outro lugar; nada foi apagado ali."), e se o lugar não informar nem
+  identidade nem caminho final a exclusão não começa. Limite: o lugar é fixado quando o trabalho começa, não quando a
+  seleção foi feita; uma troca entre selecionar e confirmar não é percebida.
+- Mover entre discos: a origem só é apagada se ainda for o arquivo que foi lido (mesma identidade, com o tamanho
+  copiado). Se outro arquivo foi posto no lugar dela depois da leitura, ele fica, e o item aparece com "Copiado, mas não
+  foi possível apagar a origem: no lugar dela há agora outro arquivo, ou ela mudou depois de copiada." Num sistema de
+  arquivos que não informa identidade, vale o caminho, como antes.
   Um link dentro da pasta escolhida (junção, link simbólico) nunca é seguido: sai só o link, e o que ele aponta fica.
 
 ## Resultado

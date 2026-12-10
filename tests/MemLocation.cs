@@ -10,7 +10,7 @@ namespace PathGrid.Tests
 {
     // Provedor em memória: todos os testes do motor rodam contra ele, nunca contra o disco.
     // Caminhos no estilo X:\a\b, sem diferenciar maiúsculas; a raiz são os 3 primeiros caracteres.
-    public sealed class MemLocation : ILocation
+    public sealed class MemLocation : ILocation, IIdentityDelete
     {
         const int DiskFull = unchecked((int)0x80070070), DirNotEmpty = unchecked((int)0x80070091);
         static readonly DateTime DefaultTime = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -187,7 +187,7 @@ namespace PathGrid.Tests
                 if (!_nodes.TryGetValue(p, out n) || n.IsDir) throw new FileNotFoundException(path);
                 if ((n.Flags & ItemFlags.CloudOnly) != 0) _cloudReads++;
                 if (readAhead) _readAheadPaths.Add(p);
-                return new MemReader(this, p, n.Data, n.Len);
+                return new MemReader(this, p, n.Data, n.Len) { Id = "mem:" + n.Id };
             }
         }
 
@@ -207,10 +207,11 @@ namespace PathGrid.Tests
                 string temp = UniqueTemps ? PathUtil.UniqueTemp(p, Guid.NewGuid().ToString("N")) : p + Tuning.TempSuffix;
                 if (_openTemps.Contains(temp)) throw new IOException("temporário em uso por outro gravador: " + temp);
                 _openTemps.Add(temp);
-                _nodes[temp] = new Node { Path = temp, Modified = DateTime.UtcNow, Created = DateTime.UtcNow };
+                var made = new Node { Path = temp, Modified = DateTime.UtcNow, Created = DateTime.UtcNow };
+                _nodes[temp] = made;
                 _openWriters++;
                 if (_openWriters > _maxWriters) _maxWriters = _openWriters;
-                return new MemWriter(this, p, temp);
+                return new MemWriter(this, p, temp) { Id = "mem:" + made.Id };
             }
         }
 
@@ -256,6 +257,42 @@ namespace PathGrid.Tests
         }
 
         public void DeletePermanent(string path) { DeletePermanent(path, null, null); }
+
+        // IIdentityDelete, como o disco: a identidade é a do nó.
+        public bool DeleteIfSame(string path, string id, long size)
+        {
+            string p;
+            lock (_lock)
+            {
+                p = Norm(path);
+                CheckOnline(p);
+                Node n;
+                if (!_nodes.TryGetValue(p, out n)) return true;
+                if ("mem:" + n.Id != id) return false;
+                if (size >= 0 && !n.IsDir && n.Len != size) return false;
+            }
+            DeleteNode(p, null, null);
+            return true;
+        }
+
+        public string DeletePlace(string dir)
+        {
+            lock (_lock)
+            {
+                string p = Norm(dir);
+                bool off;
+                if (_offline.TryGetValue(RootOf(p), out off) && off) return null;
+                Node n;
+                return _nodes.TryGetValue(p, out n) ? "mem:" + n.Id : "path:" + p.ToUpperInvariant();
+            }
+        }
+
+        public void DeletePermanent(string path, string place, Action checkpoint, Action<string> deleted)
+        {
+            string now = DeletePlace(PathUtil.Parent(path));
+            if (place != null && now != place) throw new IOException("O caminho passou a levar a outro lugar; nada foi apagado ali.");
+            DeletePermanent(path, checkpoint, deleted);
+        }
 
         // Como o disco: a pasta é percorrida em ordem de nome, checkpoint antes de cada item de dentro dela, e cada item
         // sai na sua vez (a pasta depois do que há nela). Um link de pasta é folha: sai só ele.
@@ -541,8 +578,9 @@ namespace PathGrid.Tests
             };
         }
 
-        sealed class MemReader : IReader
+        sealed class MemReader : IReader, IIdentified
         {
+            public string Id { get; set; }
             readonly MemLocation _m; readonly string _path; readonly byte[] _data; readonly int _len; int _pos;
             volatile bool _cancelled;
             public MemReader(MemLocation m, string path, byte[] data, int len) { _m = m; _path = path; _data = data; _len = len; }
@@ -567,8 +605,9 @@ namespace PathGrid.Tests
             public void Dispose() { }
         }
 
-        sealed class MemWriter : IWriter
+        sealed class MemWriter : IWriter, IIdentified
         {
+            public string Id { get; set; }
             readonly MemLocation _m; readonly string _final, _temp;
             bool _open = true, _done;
             public MemWriter(MemLocation m, string final, string temp) { _m = m; _final = final; _temp = temp; }

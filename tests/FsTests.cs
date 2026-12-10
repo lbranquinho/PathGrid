@@ -372,49 +372,101 @@ namespace PathGrid.Tests
             finally { FsLocation.Instance.DeletePermanent(d); }
         }
 
-        // O caminho passa por uma junção e ela é apontada para outro lugar durante uma pausa: ou o Windows recusa a troca
-        // (a junção está presa), ou a exclusão para. Em nenhum caso o lugar novo perde arquivo.
+        // O caminho passa por uma junção e ela é apontada para outro lugar durante uma pausa: a exclusão continua na
+        // pasta onde começou (os itens são abertos a partir do handle dela), e o lugar novo não perde nada.
         public static void Fs_DeletePermanent_JunctionRetargetedMeanwhile_NewPlaceUntouched()
         {
             string d = T.TempDir();
             string a = Path.Combine(d, "a"), b = Path.Combine(d, "b"), elo = Path.Combine(d, "elo");
             foreach (string lado in new[] { a, b })
             {
-                Directory.CreateDirectory(Path.Combine(lado, "alvo"));
+                Directory.CreateDirectory(Path.Combine(lado, "alvo", "sub"));
                 for (int i = 0; i < 5; i++) File.WriteAllText(Path.Combine(lado, "alvo", "f" + i + ".txt"), "x");
+                File.WriteAllText(Path.Combine(lado, "alvo", "sub", "g.txt"), "x");
+                File.WriteAllText(Path.Combine(lado, "solto.txt"), "x");
             }
             MakeJunction(elo, a);
             try
             {
                 int calls = 0;
                 bool swapped = false;
-                Exception stopped = null;
-                try
+                FsLocation.Instance.DeletePermanent(Path.Combine(elo, "alvo"), delegate
                 {
-                    FsLocation.Instance.DeletePermanent(Path.Combine(elo, "alvo"), delegate
-                    {
-                        if (++calls != 2) return;
-                        try
-                        {
-                            Directory.Delete(elo);   // só o link
-                            MakeJunction(elo, b);
-                            swapped = true;
-                        }
-                        catch (IOException) { }
-                        catch (UnauthorizedAccessException) { }
-                        System.Threading.Thread.Sleep(Tuning.PlaceRecheckMs + 50);   // como uma pausa
-                    }, null);
-                }
-                catch (IOException e) { stopped = e; }
-                T.Eq(5, Directory.GetFiles(Path.Combine(b, "alvo")).Length, "o lugar novo não perdeu nada (trocou=" + swapped + ")");
-                if (swapped) T.True(stopped != null, "com a junção trocada, a exclusão parou");
-                else T.True(!Directory.Exists(Path.Combine(a, "alvo")), "sem troca, a exclusão terminou no lugar certo");
+                    if (++calls != 2) return;
+                    Directory.Delete(elo);   // só o link
+                    MakeJunction(elo, b);
+                    swapped = true;
+                }, null);
+                T.True(swapped, "a junção foi trocada no meio");
+                T.Eq(5, Directory.GetFiles(Path.Combine(b, "alvo")).Length, "o lugar novo não perdeu arquivo");
+                T.True(File.Exists(Path.Combine(b, "alvo", "sub", "g.txt")), "nem o que há nas subpastas dele");
+                T.True(!Directory.Exists(Path.Combine(a, "alvo")), "a pasta escolhida saiu inteira de onde estava");
+
+                // Arquivo solto: o nome é procurado na pasta aberta no começo, e é dela que ele sai.
+                FsLocation.Instance.DeletePermanent(Path.Combine(elo, "solto.txt"));
+                T.True(!File.Exists(Path.Combine(b, "solto.txt")) && File.Exists(Path.Combine(a, "solto.txt")), "pelo caminho de agora, sai o de b");
+
+                // Com o lugar guardado no começo do trabalho, a raiz seguinte não é procurada no lugar novo.
+                string place = FsLocation.Instance.DeletePlace(elo);
+                Directory.Delete(elo);
+                MakeJunction(elo, a);
+                T.Throws<IOException>(() => FsLocation.Instance.DeletePermanent(Path.Combine(elo, "solto.txt"), place, null, null), "o caminho leva a outro lugar");
+                T.True(File.Exists(Path.Combine(a, "solto.txt")), "nada saiu do lugar novo");
             }
             finally
             {
                 if (Directory.Exists(elo)) Directory.Delete(elo);
                 FsLocation.Instance.DeletePermanent(d);
             }
+        }
+
+        // Links e somente leitura: sai o link, nunca o alvo; arquivo e pasta somente leitura saem.
+        public static void Fs_DeletePermanent_ByHandle_LinksAndReadOnly()
+        {
+            string d = T.TempDir();
+            string alvo = Path.Combine(d, "alvo"), raiz = Path.Combine(d, "raiz"), elo = Path.Combine(raiz, "elo");
+            Directory.CreateDirectory(alvo);
+            File.WriteAllText(Path.Combine(alvo, "fica.txt"), "x");
+            Directory.CreateDirectory(Path.Combine(raiz, "ro"));
+            string ro = Path.Combine(raiz, "ro", "r.txt");
+            File.WriteAllText(ro, "x");
+            File.SetAttributes(ro, FileAttributes.ReadOnly);
+            File.SetAttributes(Path.Combine(raiz, "ro"), FileAttributes.Directory | FileAttributes.ReadOnly);
+            MakeJunction(elo, alvo);
+            try
+            {
+                var gone = new List<string>();
+                FsLocation.Instance.DeletePermanent(raiz, null, gone.Add);
+                T.True(!Directory.Exists(raiz), "a pasta saiu");
+                T.True(File.Exists(Path.Combine(alvo, "fica.txt")), "o alvo da junção ficou");
+                T.Eq(4, gone.Count, "junção, arquivo, pasta somente leitura e a raiz: " + string.Join("|", gone));
+                T.Eq(raiz, gone[gone.Count - 1], "a raiz por último");
+            }
+            finally { FsLocation.Instance.DeletePermanent(d); }
+        }
+
+        // Apagar conferindo a identidade: outro arquivo no mesmo nome não sai.
+        public static void Fs_DeleteIfSame_OnlyTheSameFile()
+        {
+            string d = T.TempDir();
+            string f = Path.Combine(d, "a.bin");
+            try
+            {
+                File.WriteAllBytes(f, new byte[10]);
+                string id = FsLocation.Instance.FileId(f);
+                T.True(id != null, "o disco informa a identidade");
+                T.True(!FsLocation.Instance.DeleteIfSame(f, id, 11), "tamanho diferente: fica");
+                File.Move(f, f + ".velho");
+                File.WriteAllBytes(f, new byte[10]);   // outro arquivo, mesmo nome e tamanho
+                T.True(!FsLocation.Instance.DeleteIfSame(f, id, 10), "outro arquivo no lugar: fica");
+                T.True(File.Exists(f), "o substituto não foi tocado");
+                File.Delete(f);
+                File.Move(f + ".velho", f);
+                T.True(FsLocation.Instance.DeleteIfSame(f, id, 10), "o mesmo arquivo: sai");
+                T.True(!File.Exists(f), "saiu");
+                T.True(FsLocation.Instance.DeleteIfSame(f, id, 10), "o que já não existe conta como saído");
+            }
+            finally { FsLocation.Instance.DeletePermanent(d); }
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]

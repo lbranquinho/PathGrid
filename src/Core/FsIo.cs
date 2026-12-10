@@ -23,8 +23,21 @@ namespace PathGrid.Core
     // mantém até Tuning.ReadAheadRequests pedidos de Tuning.Block em andamento num handle overlapped, sempre na ordem do
     // arquivo, e copia cada pedido pronto para o bloco de quem chama: um SSD só entrega a velocidade toda com vários pedidos
     // ao mesmo tempo. Os buffers do modo à frente são do próprio leitor e voltam ao sistema no Dispose.
-    internal sealed unsafe class FsReader : IReader
+    internal sealed unsafe class FsReader : IReader, IIdentified
     {
+        // A identidade do arquivo aberto (o alvo, se o caminho era um link). null depois de fechado ou sem índice.
+        public string Id
+        {
+            get
+            {
+                lock (_cancelLock)
+                {
+                    if (_disposed || _h.IsClosed) return null;
+                    return FsLocation.IdOf(_h);
+                }
+            }
+        }
+
         const int ERROR_IO_PENDING = 997;
         const int ERROR_OPERATION_ABORTED = 995;
         static int _aheadBuffersLive;
@@ -361,8 +374,12 @@ namespace PathGrid.Core
 
     // Grava num nome temporário e só dá o nome final no Commit. O handle fica aberto de OpenWrite até Commit ou Abort:
     // datas, atributos, troca de nome e exclusão são feitos por ele, sem reabrir o arquivo (uma abertura por arquivo copiado).
-    internal sealed class FsWriter : IWriter
+    internal sealed class FsWriter : IWriter, IIdentified
     {
+        // A identidade do temporário, lida do handle que o criou: é por ela que uma sobra é reconhecida depois.
+        public string Id { get { return _id; } }
+        string _id;
+
         const uint Settable = AttrMask.Settable;
         static readonly int BasicInfoSize = Marshal.SizeOf(typeof(Native.FILE_BASIC_INFO));
 
@@ -387,7 +404,8 @@ namespace PathGrid.Core
 
         public string TempPath { get { return _temp; } }
 
-        public static FsWriter Open(string finalPath, bool unbuffered)
+        // reserving (pode ser null): recebe cada nome de temporário antes de o arquivo ser criado.
+        public static FsWriter Open(string finalPath, bool unbuffered, Action<string> reserving)
         {
             uint flags = Native.FILE_ATTRIBUTE_NORMAL | FsIo.OpenFlags(unbuffered);
             // O nome do temporário já não é o mesmo para o mesmo destino: quem impede dois gravadores do mesmo arquivo
@@ -400,8 +418,9 @@ namespace PathGrid.Core
                 for (int attempt = 0; attempt < 32; attempt++)
                 {
                     string temp = PathUtil.UniqueTemp(finalPath, Guid.NewGuid().ToString("N"));
+                    if (reserving != null) reserving(temp);
                     SafeFileHandle h = Create(PathUtil.Long(temp), flags);
-                    if (!h.IsInvalid) return new FsWriter(h, finalPath, temp, unbuffered) { _key = key };
+                    if (!h.IsInvalid) return new FsWriter(h, finalPath, temp, unbuffered) { _key = key, _id = FsLocation.IdOf(h) };
                     int code = Marshal.GetLastWin32Error();
                     h.Dispose();
                     // O nome já existe: pode ser um arquivo legítimo ou sobra de uma queda. Nunca o altera; tenta outro nome.

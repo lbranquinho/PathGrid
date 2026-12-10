@@ -1230,7 +1230,18 @@ namespace PathGrid.Tests
             Journal j = TrJournal(fs);
             int rented = BlockPool.Outstanding;
             long sum = 0;
-            long n = Transfer.CopyFile(fs, item, fs, dst, false, true, false, new PauseGate(), CancellationToken.None, c => sum += c, j);
+            // O nome do temporário chega antes de o arquivo existir, e de novo com a identidade depois de criado.
+            var announced = new List<string>();
+            string sourceId = null;
+            long n = Transfer.CopyFile(fs, item, fs, dst, false, true, false, new PauseGate(), CancellationToken.None, c => sum += c, j, false, null,
+                delegate(string final, string temp, string id)
+                {
+                    announced.Add((id == null ? "antes" : "depois") + (File.Exists(temp) ? ":existe" : ":não existe")
+                        + (PathUtil.IsTempName(PathUtil.Name(temp)) && final == dst ? "" : ":nome errado"));
+                },
+                delegate(string id) { sourceId = id; });
+            T.Eq("antes:não existe|depois:existe", string.Join("|", announced), "avisos do temporário");
+            T.Eq(fs.FileId(src), sourceId, "a identidade do arquivo lido");
             T.Eq(data.Length, n, "bytes copiados");
             T.Eq(data.Length, sum, "avisos somam o tamanho");
             T.True(IoSame(data, File.ReadAllBytes(dst)), "conteúdo idêntico");

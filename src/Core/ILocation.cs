@@ -23,6 +23,32 @@ namespace PathGrid.Core
         void Abort();                                   // apaga o temporário
     }
 
+    // Leitor: a identidade do arquivo que ele abriu. Gravador: a do temporário que ele criou. No formato de
+    // ILocation.FileId; null quando não dá para saber.
+    public interface IIdentified
+    {
+        string Id { get; }
+    }
+
+    // Local que apaga conferindo o que está apagando.
+    public interface IIdentityDelete
+    {
+        // Apaga o item do caminho só se ele for o da identidade e, com size >= 0, tiver esse tamanho. false: ali há
+        // outro item, e nada foi tocado. true: saiu, ou já não existia.
+        bool DeleteIfSame(string path, string id, long size);
+        // Onde a pasta fica de verdade agora (junções e unidades seguidas). null: não dá para saber.
+        string DeletePlace(string dir);
+        // Como ILocation.DeletePermanent, mas só se a pasta do item ainda fica em place; senão lança sem apagar nada.
+        void DeletePermanent(string path, string place, Action checkpoint, Action<string> deleted);
+    }
+
+    // Local cujo gravador escolhe o nome do temporário na hora: reserving recebe cada nome antes de o arquivo ser
+    // criado, para quem acompanha o trabalho nunca ficar sem saber de um temporário que já existe.
+    public interface ITempAnnouncer
+    {
+        IWriter OpenWrite(string finalPath, long sizeHint, Action<string> reserving);
+    }
+
     public interface ILocation
     {
         void List(string dir, Action<IList<Item>> onChunk, CancellationToken ct);
