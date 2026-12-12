@@ -301,6 +301,7 @@ namespace PathGrid.Core
         // Ignorar só tira os erros da lista: não há nada a recolocar.
         public string Dismiss()
         {
+            if (ElevatedRetry.IsBusy(_job)) return ElevatedRetry.TextBusy;
             try { _job.DismissErrors(); }
             catch (InvalidOperationException) { return DetailsRules.TextInPass; }
             return null;
@@ -310,6 +311,8 @@ namespace PathGrid.Core
         {
             // Cancelado, o trabalho não aceita decisões (Resolve e RetryErrors voltam sem fazer nada).
             if (_job.Snapshot().State == JobState.Cancelled) return DetailsRules.TextCancelled;
+            // a cópia elevada está mexendo nos mesmos itens: decidir agora poria uma passada em cima dela
+            if (ElevatedRetry.IsBusy(_job)) return ElevatedRetry.TextBusy;
             try { a(); }
             catch (InvalidOperationException) { return DetailsRules.TextInPass; }
             _changed = true;

@@ -69,6 +69,21 @@ namespace PathGrid.Shell
         static readonly PendingLookup<Image> Exts = new PendingLookup<Image>();   // as extensões vêm antes dos próprios
         static Thread _worker;
 
+        // Chamar na abertura, fora da thread da interface: a thread dos ícones nasce aqui e os dois ícones que toda pasta
+        // usa (pasta e arquivo sem tipo) já vêm a caminho. Sem isto, tudo acontecia dentro da primeira pintura da lista
+        // (uns 20 ms da espera da abertura).
+        public static void Warm()
+        {
+            lock (Sync)
+            {
+                Image img;
+                Exts.TryGet("\\dir", out img);
+                Exts.TryGet("", out img);
+                StartWorker();
+                Monitor.Pulse(Sync);
+            }
+        }
+
         public static Image Small(Item item)
         {
             if (item == null) return null;

@@ -25,6 +25,22 @@ namespace PathGrid.UI
                 return f.ShowDialog(owner) == DialogResult.OK;
         }
 
+        // Renomear em lote: as regras e a prévia. Devolve os pares nome antigo, nome novo a aplicar, ou null se cancelado.
+        // items: a seleção na ordem da tela; others: os nomes à vista na pasta.
+        public static List<KeyValuePair<string, string>> BatchRename(IWin32Window owner, IList<Item> items, IList<string> others)
+        {
+            using (var f = new BatchRenameForm(items, others))
+                return f.ShowDialog(owner) == DialogResult.OK ? f.Pairs : null;
+        }
+
+        // As opções do programa. place e install dizem onde "abrir pastas com o PathGrid" mexe e qual é a pasta de
+        // instalação; exe é este executável.
+        public static void Options(IWin32Window owner, DefaultPlace place, InstallPlace install, string exe)
+        {
+            using (var f = new OptionsForm(place, install, exe))
+                f.ShowDialog(owner);
+        }
+
         // Conflitos, erros e resumo de um trabalho. As decisões valem na hora; ao fechar, o trabalho volta à fila uma vez
         // se algo foi decidido ou recolocado.
         public static void JobDetails(IWin32Window owner, Job job, CopyQueue queue)
@@ -50,19 +66,30 @@ namespace PathGrid.UI
         // importar enquanto ela está aberta.
         public static bool Confirm(IWin32Window owner, string title, string text, string okLabel, string cancelLabel, Action<Form> shown)
         {
-            using (var f = new ConfirmForm(title, text, okLabel, cancelLabel))
+            using (var f = new ConfirmForm(title, text, okLabel, cancelLabel, null))
             {
                 if (shown != null) shown(f);
                 return f.ShowDialog(owner) == DialogResult.OK;
             }
         }
 
+        // Uma pergunta com uma terceira saída (extraLabel), que não é o botão de perigo nem o que não faz nada.
+        // DialogResult.OK, DialogResult.Retry (a terceira) ou DialogResult.Cancel.
+        public static DialogResult Confirm3(IWin32Window owner, string title, string text, string okLabel, string extraLabel, string cancelLabel)
+        {
+            using (var f = new ConfirmForm(title, text, okLabel, cancelLabel, extraLabel))
+            {
+                DialogResult r = f.ShowDialog(owner);
+                return r == DialogResult.OK || r == DialogResult.Retry ? r : DialogResult.Cancel;
+            }
+        }
+
         sealed class ConfirmForm : Form
         {
-            readonly PButton _ok, _cancel;
+            readonly PButton _ok, _cancel, _extra;
             readonly Label _text;
 
-            public ConfirmForm(string title, string text, string okLabel, string cancelLabel)
+            public ConfirmForm(string title, string text, string okLabel, string cancelLabel, string extraLabel)
             {
                 Text = title;
                 Font = Theme.F(9.5f);
@@ -75,7 +102,12 @@ namespace PathGrid.UI
                 KeyPreview = true;
                 BackColor = Theme.P.Card;
 
+                _ok = UI.Btn(okLabel, BtnKind.Danger, null, delegate { DialogResult = DialogResult.OK; });
+                _cancel = UI.Btn(cancelLabel, BtnKind.Secondary, null, delegate { DialogResult = DialogResult.Cancel; });
+                if (extraLabel != null) _extra = UI.Btn(extraLabel, BtnKind.Secondary, null, delegate { DialogResult = DialogResult.Retry; });
                 int pad = Theme.S(20), width = Theme.S(440), glyph = Theme.S(32);
+                // com três botões a janela alarga até eles caberem
+                if (_extra != null) width = Math.Max(width, 2 * pad + _ok.PreferredWidth + _extra.PreferredWidth + _cancel.PreferredWidth + 2 * Theme.S(8));
                 int textW = width - 2 * pad - glyph - Theme.S(8);
                 _text = UI.Para(text ?? "", 10f, null, textW);
                 _text.Location = new Point(pad + glyph + Theme.S(8), pad);
@@ -83,14 +115,20 @@ namespace PathGrid.UI
                 _text.Height = Math.Max(_text.Height, glyph);
                 Controls.Add(_text);
 
-                _ok = UI.Btn(okLabel, BtnKind.Danger, null, delegate { DialogResult = DialogResult.OK; });
-                _cancel = UI.Btn(cancelLabel, BtnKind.Secondary, null, delegate { DialogResult = DialogResult.Cancel; });
                 int bh = Theme.S(34), y = _text.Bottom + Theme.S(20);
                 _cancel.Bounds = new Rectangle(width - pad - _cancel.PreferredWidth, y, _cancel.PreferredWidth, bh);
-                _ok.Bounds = new Rectangle(_cancel.Left - Theme.S(8) - _ok.PreferredWidth, y, _ok.PreferredWidth, bh);
+                int right = _cancel.Left;
+                if (_extra != null)
+                {
+                    _extra.Bounds = new Rectangle(right - Theme.S(8) - _extra.PreferredWidth, y, _extra.PreferredWidth, bh);
+                    right = _extra.Left;
+                    Controls.Add(_extra);
+                    _extra.TabIndex = 1;
+                }
+                _ok.Bounds = new Rectangle(right - Theme.S(8) - _ok.PreferredWidth, y, _ok.PreferredWidth, bh);
                 Controls.Add(_ok);
                 Controls.Add(_cancel);
-                _ok.TabIndex = 1;
+                _ok.TabIndex = 2;
                 _cancel.TabIndex = 0;
                 ClientSize = new Size(width, y + bh + pad);
                 Theme.Restyle(this, Theme.P.Card);
@@ -117,12 +155,20 @@ namespace PathGrid.UI
                         return true;
                     case Keys.Enter:
                         // Enter vale para o botão com o foco; sem nenhum focado, não exclui
-                        DialogResult = _ok.Focused ? DialogResult.OK : DialogResult.Cancel;
+                        DialogResult = _ok.Focused ? DialogResult.OK : _extra != null && _extra.Focused ? DialogResult.Retry : DialogResult.Cancel;
                         return true;
                     case Keys.Left:
                     case Keys.Right:
-                        (_ok.Focused ? (Control)_cancel : _ok).Focus();
-                        return true;
+                        {
+                            // na ordem da tela: perigo, a terceira saída, o que não faz nada
+                            var row = new List<Control> { _ok };
+                            if (_extra != null) row.Add(_extra);
+                            row.Add(_cancel);
+                            int at = row.FindIndex(delegate(Control c) { return c.Focused; });
+                            if (at < 0) at = row.Count - 1;
+                            row[(at + (keyData == Keys.Left ? row.Count - 1 : 1)) % row.Count].Focus();
+                            return true;
+                        }
                 }
                 return base.ProcessDialogKey(keyData);
             }
@@ -150,7 +196,7 @@ namespace PathGrid.UI
         readonly Panel[] _pages = { new Panel(), new Panel(), new Panel() };
         readonly GridList _conflictList = new GridList(), _errorList = new GridList();
         readonly SummaryView _summary = new SummaryView();
-        readonly PButton _replace, _skip, _keepBoth, _newer, _selectAll, _retry, _dismiss, _close;
+        readonly PButton _replace, _skip, _keepBoth, _newer, _selectAll, _retry, _admin, _dismiss, _close;
         readonly Label _note;
         readonly Timer _timer = new Timer { Interval = Tuning.DetailsRefreshMs };
         readonly Dictionary<string, bool> _bin = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -160,6 +206,7 @@ namespace PathGrid.UI
         List<ItemError> _errors = new List<ItemError>();
         JobState _state;
         string _message;   // o motivo da última ação recusada
+        string _adminSaid;   // o que a última repetição como administrador respondeu (para o condutor de teste)
         bool _closed, _listening;
 
         public JobDetailsForm(Job job, CopyQueue queue)
@@ -202,13 +249,14 @@ namespace PathGrid.UI
             _newer = UI.Btn("Substituir se for mais novo", BtnKind.Secondary, null, delegate { Act(ConflictChoice.ReplaceIfNewer); });
             _selectAll = UI.Btn("Selecionar todos", BtnKind.Ghost, null, delegate { _conflictList.SelectAll(); _conflictList.Focus(); });
             _retry = UI.Btn("Tentar de novo", BtnKind.Primary, null, delegate { Retry(); });
+            _admin = UI.Btn(ElevatedRetry.TextLabel, BtnKind.Secondary, null, delegate { RetryAsAdmin(); });
             _dismiss = UI.Btn("Ignorar", BtnKind.Secondary, null, delegate { Dismiss(); });
             _close = UI.Btn("Fechar", BtnKind.Secondary, null, delegate { Close(); });
             _note = UI.L("", 9.5f, "warn", false);
             _note.AutoEllipsis = true;
 
             _pages[0].Controls.AddRange(new Control[] { _conflictList, _replace, _skip, _keepBoth, _newer, _selectAll });
-            _pages[1].Controls.AddRange(new Control[] { _errorList, _retry, _dismiss });
+            _pages[1].Controls.AddRange(new Control[] { _errorList, _retry, _admin, _dismiss });
             _pages[2].Controls.Add(_summary);
             Controls.Add(_tabs);
             Controls.AddRange(_pages);
@@ -363,6 +411,10 @@ namespace PathGrid.UI
             List<int> sel = _conflictList.SelectedIndices;
             bool known = BinKnown(sel);
             DetailsActions a = DetailsRules.Enabled(_state, _conflicts.Count, sel.Count, known, _errors.Count);
+            // com a cópia elevada mexendo nos itens, nada se decide; só selecionar
+            bool admin = ElevatedRetry.IsBusy(_job);
+            if (admin) a &= DetailsActions.SelectAll;
+            _admin.Enabled = ElevatedRetry.CanOffer(_state, _errors, admin);
             _replace.Enabled = (a & DetailsActions.Replace) != 0;
             _newer.Enabled = (a & DetailsActions.ReplaceIfNewer) != 0;
             _skip.Enabled = (a & DetailsActions.Skip) != 0;
@@ -370,7 +422,7 @@ namespace PathGrid.UI
             _selectAll.Enabled = (a & DetailsActions.SelectAll) != 0;
             _retry.Enabled = (a & DetailsActions.Retry) != 0;
             _dismiss.Enabled = (a & DetailsActions.Dismiss) != 0;
-            string note = _message ?? DetailsRules.Note(_state, _conflicts.Count, _errors.Count);
+            string note = admin ? ElevatedRetry.TextRunning : _message ?? DetailsRules.Note(_state, _conflicts.Count, _errors.Count);
             if (note == null && sel.Count > 0 && !known && _tabs.Selected == (int)DetailsTab.Conflicts) note = DetailsRules.TextCheckingBin;
             _note.Text = note ?? "";
         }
@@ -412,6 +464,21 @@ namespace PathGrid.UI
             if (RefusedWhileClosing()) return;
             _message = _decisions.Retry();
             if (_message == null) { Close(); return; }
+            Reload(true);
+        }
+
+        // Só os erros de acesso negado, por uma cópia elevada deste executável (o Windows pergunta). A janela continua
+        // aberta e mostra o que deu; recusada a pergunta, os erros ficam como estavam.
+        void RetryAsAdmin()
+        {
+            if (RefusedWhileClosing()) return;
+            _message = Commands.RetryAsAdmin(_job, delegate(string said)
+            {
+                if (_closed || IsDisposed) return;
+                _message = said == ElevatedRetry.TextDone ? null : said;
+                _adminSaid = said;
+                Reload(true);
+            });
             Reload(true);
         }
 
@@ -457,7 +524,8 @@ namespace PathGrid.UI
             _selectAll.Bounds = new Rectangle(page.Width - _selectAll.PreferredWidth, by, _selectAll.PreferredWidth, bh);
             _errorList.Bounds = new Rectangle(0, 0, page.Width, listH);
             _retry.Bounds = new Rectangle(0, by, _retry.PreferredWidth, bh);
-            _dismiss.Bounds = new Rectangle(_retry.Right + gap, by, _dismiss.PreferredWidth, bh);
+            _admin.Bounds = new Rectangle(_retry.Right + gap, by, _admin.PreferredWidth, bh);
+            _dismiss.Bounds = new Rectangle(_admin.Right + gap, by, _dismiss.PreferredWidth, bh);
             _summary.Bounds = new Rectangle(0, 0, page.Width, page.Height);
         }
 
@@ -497,6 +565,15 @@ namespace PathGrid.UI
 
         internal void SelectAllConflicts() { _conflictList.SelectAll(); }
 
+        internal string AdminSaid { get { return _adminSaid; } }
+
+        internal bool PressAdmin()
+        {
+            if (!_admin.Enabled) return false;
+            RetryAsAdmin();
+            return true;
+        }
+
         // O clique no botão, só se ele está ligado agora.
         internal bool Press(DetailsActions button)
         {
@@ -514,6 +591,7 @@ namespace PathGrid.UI
         {
             var sb = new StringBuilder();
             sb.Append("aba ").Append(_tabs.Selected).Append("; estado ").Append(_state).Append("; aviso: ").Append(_note.Text == "" ? "nenhum" : _note.Text);
+            sb.Append("; ").Append(ElevatedRetry.TextLabel).Append(_admin.Enabled ? ": ligado" : ": desligado");
             if (_conflicts.Count > 0) sb.Append("\nconflitos:\n").Append(_conflictList.Describe());
             if (_errors.Count > 0) sb.Append("\nerros:\n").Append(_errorList.Describe());
             return sb.ToString();
@@ -556,6 +634,156 @@ namespace PathGrid.UI
         }
     }
 
+    // Opções do programa. Por enquanto uma: ser o programa que abre pastas no Windows, pela mesma troca da linha de
+    // comando (DefaultOption). A caixa vale na hora; o estado é lido e a troca é feita fora da thread da interface. Só
+    // aceita clique com o programa instalado (ou para desligar o que uma cópia solta ligou); senão mostra o motivo.
+    internal sealed class OptionsForm : Form
+    {
+        const string TextChecking = "Verificando...";
+
+        readonly DefaultPlace _place;
+        readonly InstallPlace _install;
+        readonly string _exe;
+        readonly PCheck _default;
+        readonly Label _note;
+        readonly PButton _close;
+        bool _closed, _showing, _busy, _read;
+
+        public OptionsForm(DefaultPlace place, InstallPlace install, string exe)
+        {
+            _place = place;
+            _install = install;
+            _exe = exe;
+            Text = "Opções";
+            Font = Theme.F(9.5f);
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            KeyPreview = true;
+            BackColor = Theme.P.Card;
+
+            int pad = Theme.S(20), width = Theme.S(540), inner = width - 2 * pad, y = pad;
+            Label head = UI.L("Pastas do Windows", 9.5f, null, true);
+            head.Bounds = new Rectangle(pad, y, inner, head.Height);
+            y = head.Bottom + Theme.S(2);
+            _default = new PCheck(DefaultOption.Label, false) { Enabled = false };
+            _default.Bounds = new Rectangle(pad, y, inner, Theme.S(28));
+            _default.CheckedChanged += delegate { OnToggled(); };
+            y += Theme.S(28);
+            // o espaço do texto mais longo (e de um erro de três linhas) fica reservado: a janela não muda de tamanho
+            int noteX = pad + Theme.S(26), noteW = inner - Theme.S(26);
+            _note = UI.Para(DefaultOption.TextOnElsewhere, 9.5f, "2", noteW);
+            int lines3 = TextRenderer.MeasureText("A\nA\nA", _note.Font, new Size(noteW, 2000), TextFormatFlags.WordBreak).Height + Theme.S(4);
+            _note.Bounds = new Rectangle(noteX, y, noteW, Math.Max(_note.Height, lines3));
+            _note.Text = TextChecking;
+            y = _note.Bottom + Theme.S(20);
+
+            _close = UI.Btn("Fechar", BtnKind.Secondary, null, delegate { DialogResult = DialogResult.Cancel; });
+            int bh = Theme.S(34);
+            _close.Bounds = new Rectangle(width - pad - _close.PreferredWidth, y, _close.PreferredWidth, bh);
+            Controls.Add(head);
+            Controls.Add(_default);
+            Controls.Add(_note);
+            Controls.Add(_close);
+            _default.TabIndex = 0;
+            _close.TabIndex = 1;
+            ClientSize = new Size(width, y + bh + pad);
+            Theme.Restyle(this, Theme.P.Card);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.ApplyWindow(this);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            _close.Focus();
+            Run(delegate { return null; });
+            Dialogs.RaiseShown(this);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _closed = true;
+            base.OnFormClosed(e);
+        }
+
+        // Fora da thread da interface: a troca pedida (null: só ler) e depois o estado como ficou.
+        void Run(Func<string> change)
+        {
+            _busy = true;
+            _default.Enabled = false;
+            Starter.Shared.Run(delegate
+            {
+                string why = null;
+                DefaultOptionState state = null;
+                try
+                {
+                    why = change();
+                    state = DefaultOption.Read(_place, _install, _exe);
+                }
+                catch (Exception ex) { why = DefaultOption.TextFailed + ex.Message; }
+                try { BeginInvoke((Action)delegate { if (!_closed) Show(state, why); }); }
+                catch (InvalidOperationException) { }   // a janela fechou no meio do caminho
+            });
+        }
+
+        void Show(DefaultOptionState state, string failure)
+        {
+            _busy = false;
+            _read = true;
+            _showing = true;
+            try { _default.Checked = state != null && state.On; }
+            finally { _showing = false; }
+            _default.Enabled = state != null && state.Enabled;
+            _default.Invalidate();
+            string role = failure != null ? "danger" : "2";
+            _note.Tag = role;
+            _note.ForeColor = Theme.LabelColor(role);
+            _note.Text = failure ?? (state != null ? state.Note : "");
+        }
+
+        void OnToggled()
+        {
+            if (_showing || _busy) return;
+            bool on = _default.Checked;
+            Run(delegate { return DefaultOption.Apply(_place, _install, _exe, on); });
+        }
+
+        protected override bool ProcessDialogKey(Keys keyData)
+        {
+            if (keyData == Keys.Escape || (keyData == Keys.Enter && _close.Focused))
+            {
+                DialogResult = DialogResult.Cancel;
+                return true;
+            }
+            return base.ProcessDialogKey(keyData);
+        }
+
+        // ------------------------------------------------------------ para o condutor de teste
+
+        internal bool Ready { get { return _read && !_busy; } }
+
+        // O clique na caixa, só se ela está ligada agora.
+        internal bool Toggle()
+        {
+            if (!_default.Enabled || _busy) return false;
+            _default.Checked = !_default.Checked;
+            return true;
+        }
+
+        internal string Describe()
+        {
+            return "caixa=" + (_default.Checked ? "marcada" : "desmarcada") + "; " + (_default.Enabled ? "aceita clique" : "desligada") + "; texto: " + _note.Text;
+        }
+    }
+
     // Opções de copiar e mover (Shift+F5 e Shift+F6): destino, o que fazer com o que já existe, conferir e "usar como
     // padrão". Edita a especificação só ao confirmar. A Lixeira do destino é perguntada fora da thread da interface, ao
     // abrir e quando o destino para de mudar.
@@ -592,7 +820,7 @@ namespace PathGrid.UI
             destLabel.Bounds = new Rectangle(pad, y, inner, destLabel.Height);
             y = destLabel.Bottom + Theme.S(2);
             // caixa sem borda dentro de um campo desenhado (OnPaint), como a barra de endereço
-            _dest = new TextBox { Text = spec.DestDir ?? "", Font = Theme.F(10f), BorderStyle = BorderStyle.None,
+            _dest = new PTextBox(Theme.F(10f)) { Text = spec.DestDir ?? "", BorderStyle = BorderStyle.None,
                 BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
             _field = new Rectangle(pad, y + Theme.S(2), inner, Theme.S(32));
             _dest.Bounds = new Rectangle(_field.X + Theme.S(10), _field.Y + (_field.Height - _dest.Height) / 2, inner - Theme.S(20), _dest.Height);

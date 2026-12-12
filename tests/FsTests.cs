@@ -671,5 +671,70 @@ namespace PathGrid.Tests
             T.Throws<DirectoryNotFoundException>(() => FsLocation.GoneAtOpen(Native.ERROR_PATH_NOT_FOUND, free), "fora do ar: erro");
             T.Throws<IOException>(() => FsLocation.GoneAtOpen(Native.ERROR_WRITE_FAULT, Path.Combine(d, "x")), "outro erro: lança");
         }
+
+        // ---- pendências da fase 1 ----
+        // Árvore de milhares de níveis no disco, numa thread de pilha pequena: criar a pasta do fundo e apagar a árvore de
+        // vez não descem um quadro por nível. Com recursão, uma thread comum estourava a pilha e o processo fechava sem aviso.
+        public static void Fs_DeepTree_CreateAndDelete_SmallStack()
+        {
+            const int levels = 3000;
+            string d = T.TempDir();
+            string top = Path.Combine(d, "funda");
+            var sb = new System.Text.StringBuilder(top);
+            for (int i = 0; i < levels; i++) sb.Append(@"\a");
+            string deep = sb.ToString();
+            Exception failed = null;
+            bool created = false;
+            int gone = 0, checks = 0;
+            string last = null;
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    FsLocation.Instance.CreateDir(deep);
+                    Item it = FsLocation.Instance.Stat(deep);
+                    created = it != null && it.IsDir;
+                    FsLocation.Instance.CreateDir(deep);   // já existe: nada acontece
+                    using (FsWriterProbe(deep)) { }
+                    FsLocation.Instance.DeletePermanent(top, delegate { checks++; }, delegate(string p) { gone++; last = p; });
+                }
+                catch (Exception ex) { failed = ex; }
+            }, 128 * 1024);
+            try
+            {
+                t.Start();
+                T.True(t.Join(300000), "terminou");
+                T.True(failed == null, "sem erro: " + failed);
+                T.True(created, "a pasta do fundo foi criada");
+                T.True(!Directory.Exists(top), "a árvore saiu");
+                T.Eq(levels + 2, gone, "cada pasta e o arquivo do fundo avisados");
+                T.Eq(levels + 1, checks, "uma parada possível antes de cada item de dentro");
+                T.Eq(top, last, "a de cima sai por último");
+            }
+            finally
+            {
+                if (t.Join(0) && Directory.Exists(top)) FsLocation.Instance.DeletePermanent(top);
+            }
+        }
+
+        // Um arquivo dentro da pasta, criado pelo caminho longo.
+        static FileStream FsWriterProbe(string dir)
+        {
+            SafeFileHandle h = Native.CreateFileW(PathUtil.Long(Path.Combine(dir, "f.txt")), Native.GENERIC_WRITE, 0, IntPtr.Zero,
+                Native.CREATE_NEW, 0, IntPtr.Zero);
+            T.True(!h.IsInvalid, "arquivo do fundo criado");
+            return new FileStream(h, FileAccess.Write);
+        }
+
+        // Um nome de arquivo no meio do caminho: criar a pasta de dentro falha dizendo qual é, sem criar nada.
+        public static void Fs_CreateDir_FileInTheMiddle_Throws()
+        {
+            string d = T.TempDir();
+            File.WriteAllText(Path.Combine(d, "f"), "x");
+            T.Throws<IOException>(() => FsLocation.Instance.CreateDir(Path.Combine(d, @"f\a\b")), "arquivo no meio");
+            T.Eq("x", File.ReadAllText(Path.Combine(d, "f")), "arquivo intacto");
+            FsLocation.Instance.CreateDir(Path.Combine(d, @"n1\n2\n3"));
+            T.True(Directory.Exists(Path.Combine(d, @"n1\n2\n3")), "vários níveis de uma vez");
+        }
     }
 }

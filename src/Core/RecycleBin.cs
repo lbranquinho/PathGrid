@@ -239,6 +239,9 @@ namespace PathGrid.Core
         static bool IsToken(string token)
         {
             if (string.IsNullOrEmpty(token)) return false;
+            // "." e ".." no meio fariam o caminho parecer da Lixeira e levar a outro lugar
+            foreach (string part in token.Split('\\', '/'))
+                if (part == "." || part == "..") return false;
             string bin = PathUtil.Parent(PathUtil.Parent(token));
             string root = PathUtil.Parent(bin);
             return PathUtil.Name(token).StartsWith("$R", StringComparison.OrdinalIgnoreCase)

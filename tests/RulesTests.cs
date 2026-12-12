@@ -64,6 +64,7 @@ namespace PathGrid.Tests
             T.Eq(Decision.Replace, ConflictRules.Apply(ConflictChoice.ReplaceIfNewer, RFile(5, 10), RFile(5, 0)), "mais nova");
             T.Eq(Decision.Skip, ConflictRules.Apply(ConflictChoice.ReplaceIfNewer, RFile(5, -10), RFile(5, 0)), "mais velha");
             T.Eq(Decision.Skip, ConflictRules.Apply(ConflictChoice.ReplaceIfNewer, RFile(5, 0), RFile(5, 0)), "igual");
+            T.Eq(Decision.Replace, ConflictRules.Apply(ConflictChoice.ReplaceIfNewer, RFile(5, 0), null), "o existente sumiu: não lança");
             T.Eq(Decision.Replace, ConflictRules.Apply(ConflictChoice.Replace, RFile(5, -10), RFile(5, 0)), "substituir");
             T.Eq(Decision.Skip, ConflictRules.Apply(ConflictChoice.Skip, RFile(5, 10), RFile(5, 0)), "pular");
             T.Eq(Decision.KeepBoth, ConflictRules.Apply(ConflictChoice.KeepBoth, RFile(5, 10), RFile(5, 0)), "manter");

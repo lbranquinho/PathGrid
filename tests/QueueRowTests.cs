@@ -218,6 +218,59 @@ namespace PathGrid.Tests
             T.True(a != QueueRules.Row(JobKind.Copy, "t", p, null, true, true).Key, "a contagem mudou");
         }
 
+        // ---- o verbo do trabalho (ZIP) ----
+
+        public static void QRow_Verb_ZipJobsUseTheirOwnVerb()
+        {
+            JobProgress p = Prog(JobState.Running);
+            p.FilesDone = 2; p.FilesTotal = 8;
+            T.Eq("Compactando", QueueRules.Row(JobKind.Copy, ZipRules.VerbCompress, "fotos → fotos.zip", p, null, true, true).Head, "compactar, rodando");
+            T.Eq("Extraindo", QueueRules.Row(JobKind.Copy, ZipRules.VerbExtract, "fotos.zip → D:\\x", p, null, true, true).Head, "extrair, rodando");
+
+            p = Copied(1900);
+            p.Identical = 120; p.SpeedAvg = 34 * 1024 * 1024; p.ElapsedSeconds = 240;
+            T.Eq("Concluído: 1.900 compactados · iguais: 120 · 34 MB/s · 4 min",
+                QueueRules.Row(JobKind.Copy, ZipRules.VerbCompress, "t", p, null, true, true).Head, "compactar, concluído");
+            T.Eq("Concluído: 1.900 extraídos · iguais: 120 · 34 MB/s · 4 min",
+                QueueRules.Row(JobKind.Copy, ZipRules.VerbExtract, "t", p, null, true, true).Head, "extrair, concluído");
+            T.Eq("Concluído: 1 compactado", QueueRules.Row(JobKind.Copy, ZipRules.VerbCompress, "t", Copied(1), null, true, true).Head, "singular");
+            T.Eq("Concluído: 1 extraído", QueueRules.Row(JobKind.Copy, ZipRules.VerbExtract, "t", Copied(1), null, true, true).Head, "singular");
+
+            p = Copied(7);
+            p.Conflicts = 2;
+            QueueRow r = QueueRules.Row(JobKind.Copy, ZipRules.VerbExtract, "t", p, null, true, true);
+            T.Eq("Concluído com 2 conflitos", r.Head, "pendências: o cabeçalho não muda");
+            T.Eq("7 extraídos", r.Info, "o resumo embaixo");
+
+            p = Prog(JobState.Cancelled);
+            p.Copied = 3; p.FilesDone = 3; p.FilesTotal = 8; p.Errors = 1;
+            T.Eq("Cancelado: 3 extraídos · erros: 1", QueueRules.Row(JobKind.Copy, ZipRules.VerbExtract, "t", p, null, true, true).Head, "extrair, cancelado");
+            T.Eq("Cancelado: 3 compactados · erros: 1", QueueRules.Row(JobKind.Copy, ZipRules.VerbCompress, "t", p, null, true, true).Head, "compactar, cancelado");
+        }
+
+        public static void QRow_Verb_NullOrUnknownFallsBackToKind()
+        {
+            JobProgress run = Prog(JobState.Running);
+            run.FilesDone = 2; run.FilesTotal = 8; run.SpeedNow = 34 * 1024 * 1024; run.EtaSeconds = 90;
+            JobProgress end = Copied(5);
+            foreach (JobKind kind in new[] { JobKind.Copy, JobKind.Move, JobKind.Delete })
+                foreach (string verb in new[] { null, "", "copiar ", "outro " })
+                {
+                    QueueRow a = QueueRules.Row(kind, "t", run, null, true, true), b = QueueRules.Row(kind, verb, "t", run, null, true, true);
+                    T.Eq(a.Head, b.Head, "rodando: " + kind + " com verbo \"" + verb + "\"");
+                    T.Eq(a.Key, b.Key, "a mesma linha");
+                    T.Eq(QueueRules.Row(kind, "t", end, null, true, true).Head, QueueRules.Row(kind, verb, "t", end, null, true, true).Head,
+                        "concluído: " + kind + " com verbo \"" + verb + "\"");
+                }
+            T.Eq("Copiando", QueueRules.Row(JobKind.Copy, null, "t", run, null, true, true).Head, "cópia comum");
+            // o verbo do ZIP não muda o que não é texto
+            QueueRow c = QueueRules.Row(JobKind.Copy, "t", run, null, true, true), z = QueueRules.Row(JobKind.Copy, ZipRules.VerbCompress, "t", run, null, true, true);
+            T.Eq(c.Info, z.Info, "2ª linha");
+            T.Eq(c.Progress, z.Progress, "barra");
+            T.Eq(c.Buttons, z.Buttons, "botões");
+            T.True(c.Key != z.Key, "o verbo entra na chave pelo cabeçalho");
+        }
+
         // ---- revisão, rodada 1 ----
 
         public static void QRow_Eta_InfiniteOrHugeHidden()

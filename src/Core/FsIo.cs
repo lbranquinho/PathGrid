@@ -419,10 +419,12 @@ namespace PathGrid.Core
                 {
                     string temp = PathUtil.UniqueTemp(finalPath, Guid.NewGuid().ToString("N"));
                     if (reserving != null) reserving(temp);
+                    TempRegistry.Opening(temp);   // anotado antes de existir: uma queda não deixa sobra desconhecida
                     SafeFileHandle h = Create(PathUtil.Long(temp), flags);
                     if (!h.IsInvalid) return new FsWriter(h, finalPath, temp, unbuffered) { _key = key, _id = FsLocation.IdOf(h) };
                     int code = Marshal.GetLastWin32Error();
                     h.Dispose();
+                    TempRegistry.Cancel(temp);   // o nome não foi criado por este gravador
                     // O nome já existe: pode ser um arquivo legítimo ou sobra de uma queda. Nunca o altera; tenta outro nome.
                     if (code == Native.ERROR_FILE_EXISTS || code == Native.ERROR_ALREADY_EXISTS) continue;
                     throw Native.Error(code, finalPath);
@@ -517,6 +519,7 @@ namespace PathGrid.Core
             if (_failed) throw new IOException("A gravação falhou antes do fim; o arquivo não está completo. (" + _final + ")");
             long created = ApplyMetadata(source);
             Rename(replaceExisting);
+            TempRegistry.Finished(_temp, false);
             KeepCreationTime(created);
             _h.Dispose();
             Release();
@@ -542,7 +545,16 @@ namespace PathGrid.Core
                 _h.Dispose();
             }
             Release();   // falhe ou não o apagar, este gravador acabou: outro pode gravar o mesmo destino
-            if (!deleted) DeleteByPath(handleFailed);
+            if (!deleted)
+            {
+                try { DeleteByPath(handleFailed); }
+                catch
+                {
+                    TempRegistry.Finished(_temp, true);   // ficou no disco: a próxima abertura tenta de novo
+                    throw;
+                }
+            }
+            TempRegistry.Finished(_temp, false);
             _finished = true;
         }
 
@@ -551,6 +563,7 @@ namespace PathGrid.Core
         {
             _closed = true;
             _h.Dispose();
+            if (!_finished) TempRegistry.Finished(_temp, true);   // sem Commit nem Abort concluído, o temporário ainda está lá
             Release();   // o temporário fica para o Abort, mas outro gravador já pode abrir o mesmo destino
         }
 
@@ -617,7 +630,9 @@ namespace PathGrid.Core
                 _finished = true;   // a partir daqui o handle é o arquivo final: Abort não pode mais apagar
                 return;
             }
-            if (restore != Native.INVALID_FILE_ATTRIBUTES) Native.SetFileAttributesW(target, restore);   // não foi substituído: volta a ser somente leitura
+            // não foi substituído: volta a ser somente leitura. Se nem isso der, fica registrado; o erro que sai é o da troca.
+            if (restore != Native.INVALID_FILE_ATTRIBUTES && !Native.SetFileAttributesW(target, restore))
+                Log.Info("Gravação", "o atributo somente leitura não pôde ser devolvido (erro " + Marshal.GetLastWin32Error() + "): " + _final);
             throw Native.Error(code, _final);
         }
 

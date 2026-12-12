@@ -203,6 +203,8 @@ namespace PathGrid.Tests
             T.Throws<ArgumentException>(() => RecycleBin.Restore(comum, destino), "arquivo qualquer");
             T.Throws<ArgumentException>(() => RecycleBin.Restore(solto, destino), "$R fora de uma Lixeira");
             T.Throws<ArgumentException>(() => RecycleBin.Restore(@"$Recycle.Bin\S-1-5-18\$R-teste-nao-existe.txt", destino), "sem a raiz da unidade");
+            T.Throws<ArgumentException>(() => RecycleBin.Restore(Path.Combine(RecycleBinDir(d), @"..\..\$Recycle.Bin\S-1-5-18\$R-teste-nao-existe.txt"), destino), "com .. no meio");
+            T.Throws<ArgumentException>(() => RecycleBin.Restore(Path.GetPathRoot(d) + @"$Recycle.Bin\..\$R-teste-nao-existe.txt", destino), "com .. no lugar do usuário");
             // nome que o Windows nunca daria a uma entrada de verdade
             T.Throws<ArgumentException>(() => RecycleBin.Restore(Path.Combine(RecycleBinDir(d), "$I-teste-nao-existe.txt"), destino), "$I não é token");
             T.True(File.Exists(solto) && File.Exists(comum) && !File.Exists(destino), "nada foi movido");

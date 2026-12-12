@@ -56,18 +56,35 @@ namespace PathGrid.Core
                 if (it.IsDir) return;
                 throw Native.Error(Native.ERROR_ALREADY_EXISTS, path);
             }
-            string parent = PathUtil.Parent(path);
-            if (parent != "") CreateDir(parent);
-            if (!Native.CreateDirectoryW(LP(path), IntPtr.Zero))
+            // Sobe até a primeira pasta que existe e cria de cima para baixo. Sem recursão: um caminho de milhares de
+            // níveis não pode depender do tamanho da pilha de quem chama.
+            var missing = new List<string>();   // de dentro para fora
+            for (string p = path; ; )
             {
-                int code = Marshal.GetLastWin32Error();
-                if (code == Native.ERROR_ALREADY_EXISTS)
+                missing.Add(p);
+                string parent = PathUtil.Parent(p);
+                if (parent == "") break;
+                it = Stat(parent);
+                if (it != null)
                 {
-                    it = Stat(path);
-                    if (it != null && it.IsDir) return;   // outro processo criou no meio do caminho
+                    if (it.IsDir) break;
+                    throw Native.Error(Native.ERROR_ALREADY_EXISTS, parent);
                 }
-                throw Native.Error(code, path);
+                p = parent;
             }
+            for (int i = missing.Count - 1; i >= 0; i--) CreateOne(missing[i]);
+        }
+
+        static void CreateOne(string path)
+        {
+            if (Native.CreateDirectoryW(LP(path), IntPtr.Zero)) return;
+            int code = Marshal.GetLastWin32Error();
+            if (code == Native.ERROR_ALREADY_EXISTS)
+            {
+                Item it = Instance.Stat(path);
+                if (it != null && it.IsDir) return;   // outro processo criou no meio do caminho
+            }
+            throw Native.Error(code, path);
         }
 
         // Sem flags: nunca substitui o destino e nunca vira cópia entre volumes.
@@ -156,7 +173,8 @@ namespace PathGrid.Core
                     ClearReadOnly(lp, attrs, path);
                     if (Native.RemoveDirectoryW(lp)) return;
                     code = Marshal.GetLastWin32Error();
-                    Native.SetFileAttributesW(lp, attrs);
+                    if (!Native.SetFileAttributesW(lp, attrs))
+                        Log.Info("Exclusão", "o atributo somente leitura não pôde ser devolvido (erro " + Marshal.GetLastWin32Error() + "): " + path);
                 }
             }
             if (code == Native.ERROR_FILE_NOT_FOUND || code == Native.ERROR_PATH_NOT_FOUND) return;

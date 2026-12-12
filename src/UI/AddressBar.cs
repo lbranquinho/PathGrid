@@ -47,17 +47,16 @@ namespace PathGrid.UI
 
         public AddressBar()
         {
-            BackColor = Theme.P.Card;
+            BackColor = Theme.P.Address;
             Height = Theme.S(44);
             _back = NavButton(G.Back, "Voltar (Alt+←)", delegate { Raise(BackClicked); });
             _forward = NavButton(G.Forward, "Avançar (Alt+→)", delegate { Raise(ForwardClicked); });
             _up = NavButton(G.Up, "Subir (Backspace)", delegate { Raise(UpClicked); });
             _badge = new Badge { Visible = false };
             Controls.Add(_badge);
-            _box = new TextBox
+            _box = new PTextBox(Theme.F(9.5f))
             {
                 BorderStyle = BorderStyle.None,
-                Font = Theme.F(9.5f),
                 Visible = false,
                 BackColor = Theme.P.Input,
                 ForeColor = Theme.P.Text
@@ -190,7 +189,7 @@ namespace PathGrid.UI
                 foreach (string p in chain)
                 {
                     bool root = PathUtil.Parent(p) == "";
-                    parts.Add(new Seg { Text = root ? p.TrimEnd('\\') : PathUtil.Name(p), Path = p });
+                    parts.Add(new Seg { Text = DevicePath.IsRoot(p) ? DevicePath.RootLabel : root ? p.TrimEnd('\\') : PathUtil.Name(p), Path = p });
                 }
             }
             parts[parts.Count - 1].Last = true;
@@ -258,11 +257,11 @@ namespace PathGrid.UI
 
         public override void ApplyTheme(Color surface)
         {
-            BackColor = Theme.P.Card;
+            BackColor = Theme.P.Address;
             Invalidate();
         }
 
-        public override Color Surface { get { return Theme.P.Card; } }
+        public override Color Surface { get { return Theme.P.Address; } }
 
         // ------------------------------------------------------------ mouse
 
@@ -353,7 +352,7 @@ namespace PathGrid.UI
             if (!_editing) return;
             string t = _box.Text;
             int cut = t.LastIndexOf('\\');
-            bool rooted = (t.Length >= 3 && t[1] == ':' && t[2] == '\\') || t.StartsWith(@"\\");
+            bool rooted = (t.Length >= 3 && t[1] == ':' && t[2] == '\\') || t.StartsWith(@"\\") || DevicePath.Is(t);
             if (cut < 0 || !rooted) { HideSuggest(); return; }
             string dir = t.Substring(0, cut + 1), prefix = t.Substring(cut + 1);
             if (!string.Equals(dir, _sugDir, StringComparison.OrdinalIgnoreCase))
@@ -385,7 +384,7 @@ namespace PathGrid.UI
             var cts = new CancellationTokenSource();
             _sugCts = cts;
             int gen = ++_sugGen;
-            ILocation loc = Provider;
+            ILocation loc = DevicePath.Is(dir) ? DeviceRules.LocationOf(dir) : Provider;
             bool hidden = ShowHidden;
             Starter.Shared.Run(delegate
             {

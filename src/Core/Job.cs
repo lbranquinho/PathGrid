@@ -3,7 +3,9 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace PathGrid.Core
@@ -20,6 +22,11 @@ namespace PathGrid.Core
         public bool Verify;
         public bool Permanent;
         public List<KeyValuePair<string, string>> Pairs;   // origem → destino exatos (Tarefa 10); null no uso normal
+        public bool PairsAnyKind;   // os pares podem ser pastas (a repetição como administrador); sem isto, só arquivos
+        // Compactar: as origens viram este arquivo ZIP dentro de DestDir (Kind = Copy, sem pares). null no uso normal.
+        public string ZipName;
+        public string Label;        // o lado esquerdo do título, no lugar de "<1º item> +N" (extrair: o nome do ZIP); null no uso normal
+        public string Verb;         // o verbo do diário, no lugar de "copiar " (ZipRules.VerbCompress, VerbExtract); null no uso normal
     }
 
     public sealed class Conflict
@@ -98,6 +105,7 @@ namespace PathGrid.Core
         readonly Stopwatch _clock = Stopwatch.StartNew();
         readonly SpeedMeter _speed = new SpeedMeter();
         readonly DeviceWait _devices;
+        readonly bool _elevatable;   // os erros de acesso negado podem ser refeitos como administrador (não num ZIP)
 
         // Estado e listas pendentes, sempre sob _sync. O cadeado nunca fica preso durante E/S nem durante um aviso de
         // StateChanged, então Snapshot nunca espera por ele mais que um instante.
@@ -181,12 +189,16 @@ namespace PathGrid.Core
                 ? spec.SourcePaths != null && !pairs
                 : spec.Dest != null && (pairs || (spec.SourcePaths != null && !string.IsNullOrEmpty(spec.DestDir))));
             if (!complete) throw new ArgumentException("Faltam a origem ou o destino.", "spec");
+            bool zip = spec.ZipName != null;
+            if (zip && (spec.Kind != JobKind.Copy || pairs || spec.ZipName.Length == 0))
+                throw new ArgumentException("Compactar é uma cópia sem pares, com o nome do ZIP.", "spec");
+            _elevatable = !zip && !(spec.Source is ZipLocation);
             _spec = spec;
             _devices = new DeviceWait(spec.Source, spec.Dest, delegate(bool waiting) { Change(delegate { _waiting = waiting; }); });
             if (pairs)
             {
                 foreach (KeyValuePair<string, string> pair in spec.Pairs)
-                    _work.Add(new ScanRoot { SourcePath = pair.Key, DestPath = pair.Value, FileOnly = true });
+                    _work.Add(new ScanRoot { SourcePath = pair.Key, DestPath = pair.Value, FileOnly = !spec.PairsAnyKind });
             }
             else
             {
@@ -194,11 +206,11 @@ namespace PathGrid.Core
                     _work.Add(new ScanRoot { SourcePath = path, DestPath = delete ? null : PathUtil.Combine(spec.DestDir, DestName(path)) });
             }
             int n = _work.Count;
-            string verb = delete ? "excluir " : spec.Kind == JobKind.Move ? "mover " : "copiar ";
+            string verb = spec.Verb ?? (delete ? "excluir " : spec.Kind == JobKind.Move ? "mover " : "copiar ");
             // Os caminhos do diário de quem exclui são da origem.
             _journal = new Journal(verb + (n == 1 ? "1 item" : Format.Count(n) + " itens"), delete ? spec.Source : spec.Dest);
             string destDir = delete ? null : !pairs ? spec.DestDir : n > 0 ? PathUtil.Parent(_work[0].DestPath) : null;
-            _title = MakeTitle(_work, destDir);
+            _title = zip ? MakeTitle(_work, null, null) + " → " + spec.ZipName : MakeTitle(_work, destDir, spec.Label);
         }
 
         // O nome que a origem terá no destino. A raiz de uma unidade ("X:\") leva só a letra.
@@ -332,11 +344,13 @@ namespace PathGrid.Core
         public event Action StateChanged;
 
         // "<1º item>[ +N] → <dois últimos trechos do destino>". Sem destino (excluir), só o lado esquerdo.
-        static string MakeTitle(List<ScanRoot> roots, string destDir)
+        // label: o lado esquerdo já pronto.
+        static string MakeTitle(List<ScanRoot> roots, string destDir, string label)
         {
             int n = roots.Count;
             string left = n == 0 ? "" : PathUtil.Name(roots[0].SourcePath);
             if (n > 1) left += " +" + Format.Count(n - 1);
+            if (!string.IsNullOrEmpty(label)) left = label;
             if (string.IsNullOrEmpty(destDir)) return left;
             string parent = PathUtil.Parent(destDir);
             string right = parent == "" ? destDir : PathUtil.Combine(PathUtil.Name(parent), PathUtil.Name(destDir));
@@ -504,6 +518,39 @@ namespace PathGrid.Core
                 TakeInFolders(added);
                 if (back) _done = false;
             });
+        }
+
+        // O resultado de uma repetição como administrador (ver Elevated.cs): cada erro refeito com sucesso sai da lista, e
+        // o que a cópia elevada fez no disco entra no diário deste trabalho, para o desfazer. O que não deu fica na lista
+        // com o motivo novo. picked e outcomes andam juntos, na mesma ordem. Um erro que já saiu da lista (decidido de
+        // outro jeito no meio do caminho) só deixa as entradas do diário.
+        public void SettleElevated(IList<ItemError> picked, IList<ElevatedOutcome> outcomes)
+        {
+            if (picked == null) throw new ArgumentNullException("picked");
+            if (outcomes == null) throw new ArgumentNullException("outcomes");
+            if (picked.Count != outcomes.Count) throw new ArgumentException("Um resultado por erro.", "outcomes");
+            lock (_sync)
+            {
+                CheckBetweenPasses();
+                for (int i = 0; i < picked.Count; i++)
+                {
+                    ItemError err = picked[i];
+                    ElevatedOutcome o = outcomes[i];
+                    foreach (JournalEntry e in o.Journal) _journal.Add(e);
+                    if (!_errors.Contains(err)) continue;
+                    if (o.Ok)
+                    {
+                        _errors.Remove(err);
+                        // a origem saiu: a cópia que já estava no destino passa a ser um mover, como na passada
+                        if (err.Retry == ErrorRetry.SourceLeft && err.Copy != null) _journal.Rewrite(err.Copy, JournalKind.Moved, err.Source.Path);
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(o.Message)) err.Message = o.Message;
+                        err.AccessDenied = o.AccessDenied;
+                    }
+                }
+            }
         }
 
         public void DismissErrors()
@@ -776,6 +823,9 @@ namespace PathGrid.Core
             Exception failure = null;
             try { Pass(roots, sourcesLeft, dirsLeft); }
             catch (Exception ex) { failure = ex; }
+            // Nenhuma thread da passada continua rodando: o local que guardava algo aberto (um ZIP) fecha agora.
+            EndPassOn(_spec.Source);
+            if (!SameLocation) EndPassOn(_spec.Dest);
             // A falha de uma thread de cópia cancela a passada; a causa é ela, não o cancelamento que as outras viram.
             if (_threadFailure != null) failure = _threadFailure;
             else if (failure is OperationCanceledException && _cancel.IsCancellationRequested) failure = null;
@@ -807,6 +857,11 @@ namespace PathGrid.Core
         void Pass(List<ScanRoot> roots, List<ItemError> sourcesLeft, List<ItemError> dirsLeft)
         {
             _aboveDest.Clear();
+            if (_spec.ZipName != null)
+            {
+                ZipPass(roots);
+                return;
+            }
             if (_spec.Kind == JobKind.Copy)
             {
                 CopyPass(roots);
@@ -834,6 +889,239 @@ namespace PathGrid.Core
             }
             RemoveHeldDirs(roots, sourcesLeft, dirsLeft);
             Interlocked.Add(ref _filesDone, dirsLeft.Count);
+        }
+
+        static void EndPassOn(ILocation loc)
+        {
+            var ends = loc as IPassEnd;
+            if (ends == null) return;
+            try { ends.PassEnded(); }
+            catch (Exception) { }
+        }
+
+        // ---- compactar ----
+        // As origens viram um arquivo ZIP em DestDir ("nome (2).zip" se o nome já existe). O ZIP é gravado pelo gravador
+        // do destino, num temporário que só ganha o nome final depois de completo e descarregado no disco: cancelado, ou
+        // interrompido por uma falha no meio de um arquivo, não fica nada. O item que nem pôde ser aberto (em uso, sem
+        // permissão) fica de fora como erro e o ZIP sai com o resto. Os erros daqui são avisos: repetir não os refaz.
+        void ZipPass(List<ScanRoot> roots)
+        {
+            Checkpoint();   // pausado antes de começar: espera aqui, sem tocar em nenhum dispositivo
+            List<ScanRoot> toScan = WithoutRepeats(roots);
+            if (toScan.Count == 0) return;
+            string zipPath = PathUtil.Combine(_spec.DestDir, _spec.ZipName);
+            IWriter writer = null;
+            BlockWriteStream output = null;
+            ZipArchive archive = null;
+            Scanner scanner = null;
+            bool committed = false;
+            try
+            {
+                Exception failure = Attempt(toScan[0].SourcePath, zipPath, delegate
+                {
+                    _ensuredDir = null;
+                    EnsureDir(_spec.DestDir);
+                    zipPath = FreeName(PathUtil.Combine(_spec.DestDir, _spec.ZipName));
+                    writer = OpenZipWriter(zipPath);
+                });
+                if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
+                output = new BlockWriteStream(writer);
+                archive = new ZipArchive(output, ZipArchiveMode.Create, true);
+                scanner = new Scanner(_spec.Source, toScan, _gate, _ct, Attempt, delegate { _counting = false; });
+                _scanner = scanner;
+                scanner.Start();
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var buffer = new byte[Tuning.ZipCopyBuffer];
+                int entries = 0;
+                ScanEntry e;
+                while (scanner.TryTake(out e))
+                {
+                    Checkpoint();
+                    if (ZipOne(archive, output, e, zipPath, writer.TempPath, names, buffer)) entries++;
+                }
+                if (scanner.Failure != null) ExceptionDispatchInfo.Capture(scanner.Failure).Throw();
+                _ct.ThrowIfCancellationRequested();   // a fila também acaba quando a passada é cancelada
+                _currentName = _spec.ZipName;
+                if (entries == 0) throw new IOException(ZipRules.TextNothingToZip);
+                ZipArchive closing = archive;
+                archive = null;
+                closing.Dispose();   // grava o índice do ZIP
+                output.Finish();
+                writer.Close(true);
+                // Último ponto em que cancelar ainda não deixa nada: daqui em diante o ZIP ganha o nome.
+                _ct.ThrowIfCancellationRequested();
+                DateTime now = DateTime.UtcNow;
+                writer.Commit(new Item { Name = PathUtil.Name(zipPath), Path = zipPath, ModifiedUtc = now, CreatedUtc = now }, false);
+                committed = true;
+                OnTemp(writer.TempPath, false);
+                var made = new JournalEntry { Kind = JournalKind.Created, Path = zipPath, Size = output.Written, ModifiedUtc = now };
+                // O desfazer compara com esta mesma consulta (o destino pode arredondar a data).
+                try
+                {
+                    Item there = _spec.Dest.Stat(zipPath);
+                    if (there != null)
+                    {
+                        made.Size = there.Size;
+                        made.ModifiedUtc = there.ModifiedUtc;
+                    }
+                }
+                catch (Exception) { }
+                _journal.Add(made);
+            }
+            catch (Exception ex)
+            {
+                if (ex is OperationCanceledException && _ct.IsCancellationRequested) throw;
+                string why = IsDiskFull(ex) ? TextDiskFull : ex.Message;
+                AddError(new Item { Name = PathUtil.Name(zipPath), Path = zipPath }, zipPath,
+                    why == ZipRules.TextNothingToZip ? why : ZipRules.TextZipNotMade + why, false, null, false, ErrorRetry.Notice);
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    // Sem ZIP: a contagem para, o que o compactador ainda quiser gravar é descartado e o temporário sai.
+                    _pass.Cancel();
+                    if (output != null) output.Dead = true;
+                    if (archive != null)
+                        try { archive.Dispose(); }
+                        catch (Exception) { }
+                    if (writer != null)
+                    {
+                        bool left = false;
+                        try { writer.Abort(); }
+                        catch (Exception) { left = true; }
+                        OnTemp(writer.TempPath, left);
+                    }
+                }
+                if (output != null) output.Dispose();
+                if (writer != null) writer.Dispose();
+                lock (_sync)
+                {
+                    _writing.Remove(zipPath);
+                    _writingTemps.Remove(zipPath);
+                    _writingIds.Remove(zipPath);
+                }
+                if (scanner != null) scanner.Close();
+            }
+        }
+
+        IWriter OpenZipWriter(string zipPath)
+        {
+            // O tamanho final não é conhecido; pede o gravador dos arquivos grandes (sem o cache do Windows).
+            IWriter w;
+            var announcer = _spec.Dest as ITempAnnouncer;
+            if (announcer != null) w = announcer.OpenWrite(zipPath, Tuning.LargeFile, delegate(string temp) { OnWriting(zipPath, temp, null); });
+            else w = _spec.Dest.OpenWrite(zipPath, Tuning.LargeFile);
+            var made = w as IIdentified;
+            OnWriting(zipPath, w.TempPath, made == null ? null : made.Id);
+            return w;
+        }
+
+        // Um item entregue pelo Scanner vai para o ZIP. Devolve true quando entrou. O nome dentro do ZIP fica em
+        // e.DestPath: o da raiz é o nome dela, e o de cada item de dentro, o da pasta dele mais "/" e o nome.
+        // Uma falha depois de o arquivo começar a ser gravado no ZIP sobe: o ZIP não pode ficar com um arquivo pela metade.
+        bool ZipOne(ZipArchive archive, BlockWriteStream output, ScanEntry e, string zipPath, string tempPath, HashSet<string> names, byte[] buffer)
+        {
+            Item source = e.Source;
+            if (e.Error != null)
+            {
+                // a raiz que não pôde ser consultada, ou a pasta que não pôde ser listada até o fim
+                AddError(source, zipPath, ZipRules.TextNotInZip + e.Error.Message, false, null, false, ErrorRetry.Notice);
+                return false;
+            }
+            if ((source.Flags & ItemFlags.DirLink) != 0)
+            {
+                Interlocked.Increment(ref _skippedLinks);
+                return false;
+            }
+            string name;
+            if (e.Parent != null) name = e.Parent.DestPath + "/" + source.Name;
+            else
+            {
+                // duas raízes com o mesmo nome (de pastas diferentes) não viram a mesma entrada
+                name = PathUtil.KeepBothName(DestName(source.Path), delegate(string n) { return names.Contains(n); });
+                names.Add(name);
+            }
+            e.DestPath = name;
+            if (source.IsDir)
+            {
+                // a pasta entra mesmo vazia; o conteúdo vem nas entradas seguintes
+                ZipArchiveEntry dir = archive.CreateEntry(name + "/");
+                dir.LastWriteTime = ZipRules.EntryTime(source.ModifiedUtc);
+                return true;
+            }
+
+            // O ZIP sendo gravado dentro de uma das pastas que ele mesmo guarda não entra nele.
+            if (SameLocation && tempPath != null && SamePath(source.Path, tempPath))
+            {
+                FileDone(e);
+                return false;
+            }
+            _currentName = source.Name;
+            IReader reader = null;
+            Exception failure = Attempt(source.Path, zipPath, delegate { reader = _spec.Source.OpenRead(source.Path, source.Size, false, false); });
+            if (failure != null)
+            {
+                FileDone(e);
+                AddError(source, zipPath, ZipRules.TextNotInZip + failure.Message, false, null, false, ErrorRetry.Notice);
+                return false;
+            }
+            long counted = 0;
+            Stream entry = null;
+            Block b = null;
+            // O cancelamento chega também a uma leitura presa no dispositivo.
+            CancellationTokenRegistration stop = _ct.Register(delegate
+            {
+                try { reader.Cancel(); }
+                catch (Exception) { }
+            });
+            try
+            {
+                ZipArchiveEntry file = archive.CreateEntry(name, CompressionLevel.Optimal);
+                file.LastWriteTime = ZipRules.EntryTime(source.ModifiedUtc);
+                entry = file.Open();
+                b = BlockPool.Rent();
+                for (;;)
+                {
+                    Checkpoint();
+                    int n = reader.Read(b);
+                    if (n <= 0) break;
+                    for (int at = 0; at < n; )
+                    {
+                        int len = Math.Min(buffer.Length, n - at);
+                        Marshal.Copy(b.Ptr + at, buffer, 0, len);
+                        entry.Write(buffer, 0, len);
+                        at += len;
+                    }
+                    counted += n;
+                    Interlocked.Add(ref _bytesDone, n);
+                    Interlocked.Add(ref _transferred, n);
+                    _speed.Add(n, _clock.ElapsedMilliseconds);
+                }
+                Stream done = entry;
+                entry = null;
+                done.Dispose();   // grava o tamanho e o CRC do arquivo
+            }
+            catch (Exception ex)
+            {
+                output.Dead = true;
+                if (ex is OperationCanceledException || IsDiskFull(ex)) throw;
+                throw new IOException("\"" + source.Name + "\": " + ex.Message, ex);
+            }
+            finally
+            {
+                stop.Dispose();
+                if (b != null) BlockPool.Return(b);
+                if (entry != null)
+                    try { entry.Dispose(); }
+                    catch (Exception) { }
+                reader.Dispose();
+            }
+            Interlocked.Add(ref _bytesDone, source.Size - counted);
+            Interlocked.Increment(ref _filesDone);
+            e.Done = true;
+            Interlocked.Increment(ref _copied);
+            return true;
         }
 
         static string TopOf(ScanRoot root)
@@ -1464,7 +1752,18 @@ namespace PathGrid.Core
             {
                 written = Transfer.CopyFile(_spec.Source, source, _spec.Dest, dest, decision == Decision.Replace, _spec.Verify, move,
                     _gate, _ct, onBytes, made, _readAhead, OnTemp, OnWriting,
-                    move ? delegate(string id) { sourceId = id; } : (Action<string>)null);
+                    move ? delegate(string id) { sourceId = id; } : (Action<string>)null,
+                    decision == Decision.Replace ? existing : null);
+            }
+            catch (DestinationChangedException)
+            {
+                // Outra janela ou outro programa gravou este destino enquanto a cópia andava. Nada foi substituído nem
+                // foi para a Lixeira: o item vira conflito, com o que está lá agora, e o dono decide.
+                Item now = null;
+                try { now = _spec.Dest.Stat(dest); }
+                catch (Exception) { }
+                lock (_sync) _conflicts.Add(new Conflict { Source = source, Existing = now ?? existing, DestPath = dest, Top = TopOf(e.Root) });
+                return null;
             }
             catch
             {
@@ -2166,7 +2465,7 @@ namespace PathGrid.Core
         {
             var err = new ItemError
             {
-                Source = source, DestPath = destPath, Message = message, AccessDenied = accessDenied,
+                Source = source, DestPath = destPath, Message = message, AccessDenied = accessDenied && _elevatable,
                 Retry = retry, FileOnly = fileOnly, Top = top, Copy = copy
             };
             lock (_sync)

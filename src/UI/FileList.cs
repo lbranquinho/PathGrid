@@ -12,7 +12,7 @@ using SortKey = PathGrid.Core.SortKey;
 namespace PathGrid.UI
 {
     // A lista de arquivos de um painel: ListView virtual desenhado à mão. Mostra o que Model tinha no último Reload().
-    public sealed class FileList : ListView, IThemed
+    public sealed partial class FileList : ListView, IThemed
     {
         public event Action<Item> ItemActivated;
         public event Action<SortKey, bool> SortChanged;
@@ -27,6 +27,7 @@ namespace PathGrid.UI
             set
             {
                 _rootInfo = value;
+                ApplyView();   // "Este Computador" fica sempre em detalhes; saindo dele, volta o modo da aba
                 if (Columns.Count > 1) Columns[ColSize].Width = Theme.S(value != null ? 190 : 100);
                 FitColumns();
                 Invalidate();
@@ -35,12 +36,87 @@ namespace PathGrid.UI
 
         public ListModel Model { get { return _model; } }
 
+        // Comparar pastas: a marca de cada linha (igual, diferente, só aqui...), escrita no fim da coluna do nome. mark
+        // devolve null para a linha sem marca; mark null tira todas. left: este lado é o esquerdo da comparação.
+        internal void SetCompare(Func<Item, CompareRow> mark, bool left)
+        {
+            _compareMark = mark;
+            _compareLeft = left;
+            Invalidate();
+        }
+
+        // Resultados de busca: a pasta de onde a busca partiu (null fora dela). A coluna "Tipo" vira "Pasta" e mostra onde
+        // cada item está; e, como dois resultados podem ter o mesmo nome, seleção, foco e rolagem acompanham o próprio
+        // item, não o nome dele.
+        internal string SearchBase
+        {
+            get { return _searchBase; }
+            set
+            {
+                if (_searchBase == value) return;
+                bool was = _searchBase != null, now = value != null;
+                _searchBase = value;
+                if (was != now && Columns.Count > ColType)
+                {
+                    Columns[ColType].Text = now ? SearchRules.TextColumnFolder : "Tipo";
+                    // o nome encolhe antes de a coluna crescer: as colunas nunca passam da largura da lista, nem por um
+                    // instante (o controle criaria a barra horizontal)
+                    int width = Theme.S(now ? 240 : 130), grow = width - Columns[ColType].Width;
+                    _fitting = true;
+                    try
+                    {
+                        if (grow > 0) Columns[ColName].Width = Math.Max(Theme.S(160), Columns[ColName].Width - grow);
+                        Columns[ColType].Width = width;
+                    }
+                    finally { _fitting = false; }
+                    FitColumns();
+                }
+                Invalidate();
+                InvalidateHeader();
+            }
+        }
+
+        string _searchBase;
+
+        // O que identifica uma linha de uma lista para a seguinte: o nome numa pasta, o próprio item nos resultados.
+        object RowKey(Item it)
+        {
+            return _searchBase != null ? (object)it : (it.Name ?? "");
+        }
+
+        sealed class RowKeys : IEqualityComparer<object>
+        {
+            public static readonly RowKeys Instance = new RowKeys();
+
+            public new bool Equals(object a, object b)
+            {
+                var x = a as string;
+                var y = b as string;
+                if (x != null || y != null) return string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
+                return ReferenceEquals(a, b);
+            }
+
+            public int GetHashCode(object o)
+            {
+                var x = o as string;
+                return x != null ? StringComparer.OrdinalIgnoreCase.GetHashCode(x) : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+            }
+        }
+
+        Func<Item, CompareRow> _compareMark;
+        bool _compareLeft;
+        static readonly Dictionary<string, int> MarkWidths = new Dictionary<string, int>(StringComparer.Ordinal);
+
         const int ColName = 0, ColSize = 1, ColDate = 2, ColType = 3;
         static readonly string[] BlankRow = { "", "", "", "" };
         const string GlyphCloud = "\uE753", GlyphUp = "\uE70E", GlyphDown = "\uE70D";
 
         readonly ListModel _model = new ListModel();
         Item[] _shown = new Item[0];   // o que a lista mostra; os índices do controle valem para isto
+        int _listVersion;              // sobe a cada troca de _shown
+
+        // Muda toda vez que a lista mostrada é trocada: quem percorre as linhas em fatias confere antes de continuar.
+        public int ListVersion { get { return _listVersion; } }
         Func<Item, RootEntry> _rootInfo;
         bool _fitting;
 
@@ -56,16 +132,17 @@ namespace PathGrid.UI
             HeaderStyle = ColumnHeaderStyle.Clickable;
             DoubleBuffered = true;
             Font = Theme.F(9.5f);
-            BackColor = Theme.P.Card;
+            BackColor = CardNow;
             ForeColor = Theme.P.Text;
             // a altura da linha vem da lista de imagens; os ícones são desenhados à parte
             SmallImageList = new ImageList { ImageSize = new Size(1, Theme.S(26)) };
             Columns.Add("Nome", Theme.S(300));
             Columns.Add("Tamanho", Theme.S(100), HorizontalAlignment.Right);
-            Columns.Add("Data de modificação", Theme.S(165));
-            Columns.Add("Tipo", Theme.S(90));
+            Columns.Add("Data de modificação", Theme.S(140));
+            Columns.Add("Tipo", Theme.S(130));
             Icons.Loaded += OnIconLoaded;
             Icons.ExtensionLoaded += OnExtensionIconLoaded;
+            ThumbShell.TypeIconLoaded += OnExtensionIconLoaded;   // o ícone grande de um tipo, nos modos com ícones
         }
 
         // ------------------------------------------------------------ API
@@ -89,12 +166,14 @@ namespace PathGrid.UI
             if (!IsHandleCreated)
             {
                 _shown = now;
+                _listVersion++;
                 VirtualListSize = n;
                 return;
             }
 
             // a mesma ordem, só com linhas entrando e saindo (a releitura pelo vigia): o controle desloca seleção e foco
-            if (old.Length > 0 && Send(LVM_GETITEMCOUNT, 0, 0) == old.Length)
+            // (com uma marcação em fatias a caminho o controle ainda não tem a seleção toda: segue pelos nomes)
+            if (!_tiles && _searchBase == null && _marking == null && old.Length > 0 && Send(LVM_GETITEMCOUNT, 0, 0) == old.Length)
             {
                 UiTrace.Begin("comparar com a anterior");
                 List<RowEdits.Op> ops = RowEdits.Compute(old, now, NameOf, Tuning.RowEditMax);
@@ -107,26 +186,31 @@ namespace PathGrid.UI
             }
 
             UiTrace.Begin("seleção antiga");
-            string focusName = null, topName = null;
-            HashSet<string> selNames = null;
-            int oldTop = Send(LVM_GETTOPINDEX, 0, 0);
+            // "nomes" aqui são as chaves das linhas (RowKey): o nome numa pasta, o próprio item nos resultados de busca
+            object focusName = null, topName = null;
+            HashSet<object> selNames = null;
+            RowKeys same = RowKeys.Instance;
+            int oldTop = TopIndex();
             if (old.Length > 0)
             {
                 int f = Next(-1, LVNI_FOCUSED);
-                if (f >= 0 && f < old.Length) focusName = old[f].Name;
-                if (oldTop >= 0 && oldTop < old.Length) topName = old[oldTop].Name;
-                int count = Send(LVM_GETSELECTEDCOUNT, 0, 0);
+                if (f >= 0 && f < old.Length) focusName = RowKey(old[f]);
+                if (oldTop >= 0 && oldTop < old.Length) topName = RowKey(old[oldTop]);
+                int count = SelectedCount;
                 if (count > 0)
                 {
                     // seleção de qualquer tamanho, pelos nomes; tudo selecionado sai da lista antiga sem perguntar ao controle
-                    selNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    selNames = new HashSet<object>(same);
                     if (count == old.Length)
-                        foreach (Item it in old) selNames.Add(it.Name ?? "");
+                        foreach (Item it in old) selNames.Add(RowKey(it));
+                    else if (_marking != null)
+                        foreach (Item it in SelectedItemsList) selNames.Add(RowKey(it));
                     else
                         for (int i = Next(-1, LVNI_SELECTED); i >= 0 && i < old.Length; i = Next(i, LVNI_SELECTED))
-                            selNames.Add(old[i].Name ?? "");
+                            selNames.Add(RowKey(old[i]));
                 }
             }
+            DropMarking();   // a seleção vai ser refeita do zero, pelos nomes
 
             UiTrace.End();
             UiTrace.Begin("casar nomes");
@@ -135,9 +219,9 @@ namespace PathGrid.UI
             {
                 for (int i = 0; i < n; i++)
                 {
-                    string name = now[i].Name ?? "";
-                    if (focus < 0 && focusName != null && string.Equals(name, focusName, StringComparison.OrdinalIgnoreCase)) focus = i;
-                    if (top < 0 && topName != null && string.Equals(name, topName, StringComparison.OrdinalIgnoreCase)) top = i;
+                    object name = RowKey(now[i]);
+                    if (focus < 0 && focusName != null && same.Equals(name, focusName)) focus = i;
+                    if (top < 0 && topName != null && same.Equals(name, topName)) top = i;
                     if (selNames != null && selNames.Contains(name)) kept++;
                 }
             }
@@ -150,25 +234,26 @@ namespace PathGrid.UI
                 UiTrace.Begin("tamanho da lista");
                 SetState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
                 _shown = now;
+                _listVersion++;
                 if (VirtualListSize != n) VirtualListSize = n;
                 UiTrace.End();
                 if (n > 0)
                 {
                     UiTrace.Begin("seleção (" + kept + " de " + n + ")");
-                    // cada linha marcada custa uma mensagem ao controle (~35 µs): marca o lado menor
+                    // cada linha marcada custa uma mensagem ao controle (~26 µs): marca o lado menor, em fatias (MarkRows)
                     _bulk = true;
                     try
                     {
                         if (allSelected) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
-                        else if (kept > n / 2)
-                        {
-                            SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
-                            for (int i = 0; i < n; i++)
-                                if (!selNames.Contains(now[i].Name ?? "")) SetState(i, 0, LVIS_SELECTED);
-                        }
                         else if (kept > 0)
+                        {
+                            bool most = kept > n / 2;
+                            if (most) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                            var rows = new List<int>(most ? n - kept : kept);
                             for (int i = 0; i < n; i++)
-                                if (selNames.Contains(now[i].Name ?? "")) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
+                                if (selNames.Contains(RowKey(now[i])) != most) rows.Add(i);
+                            MarkRows(rows, !most);
+                        }
                     }
                     finally { _bulk = false; }
                     UiTrace.End();
@@ -185,14 +270,30 @@ namespace PathGrid.UI
             finally
             {
                 UiTrace.Begin("EndUpdate");
-                EndUpdate();
+                EndUpdateNoPaint();
                 UiTrace.End();
             }
+            TileLabelCheck();
             OnSelectedIndexChanged(EventArgs.Empty);   // os avisos linha a linha foram calados: um só, com a seleção pronta
             FitColumns();
             Invalidate();
             InvalidateHeader();
         }
+
+        // Ao religar o desenho o controle do Windows pinta a lista na hora, dentro da chamada, e logo depois quem chamou
+        // invalida tudo de novo (colunas, cabeçalho): duas pinturas por entrega, a primeira presa dentro dela (25 a 40 ms na
+        // abertura). Aqui a pintura de dentro só dá a área por pintada; a que vale é a do Invalidate que vem em seguida,
+        // feita quando a interface estiver livre.
+        bool _holdPaint;
+
+        void EndUpdateNoPaint()
+        {
+            _holdPaint = true;
+            try { EndUpdate(); }
+            finally { _holdPaint = false; }
+        }
+
+        [DllImport("user32.dll")] static extern bool ValidateRect(IntPtr h, IntPtr rect);
 
         static readonly Func<Item, string> NameOf = delegate(Item it) { return it.Name; };
 
@@ -201,7 +302,7 @@ namespace PathGrid.UI
         // quem chama segue pelos nomes.
         bool ShiftRows(Item[] old, Item[] now, List<RowEdits.Op> ops)
         {
-            int oldTop = Send(LVM_GETTOPINDEX, 0, 0);
+            int oldTop = TopIndex();
             BeginUpdate();
             try
             {
@@ -231,6 +332,7 @@ namespace PathGrid.UI
                             Starter.Serial.Run(delegate { Log.Info("Lista", line); });
                             // a que falhou não entrou na contagem: o controle mostra a lista com as anteriores feitas
                             int done = count == expect - (op.Insert ? 1 : -1) ? k : -1;
+                            _listVersion++;
                             if (done >= 0) _shown = RowEdits.Partial(old, now, ops, done).ToArray();
                             else
                             {
@@ -242,6 +344,7 @@ namespace PathGrid.UI
                         }
                     }
                     _shown = now;
+                    _listVersion++;
                     if (VirtualListSize != now.Length) VirtualListSize = now.Length;
                 }
                 finally { UiTrace.End(); }
@@ -249,8 +352,9 @@ namespace PathGrid.UI
             }
             finally
             {
-                EndUpdate();
+                EndUpdateNoPaint();
             }
+            OnSelectedIndexChanged(EventArgs.Empty);   // a lista mudou: quem mostra a seleção (linha de estado) refaz a conta
             FitColumns();
             Invalidate();
             InvalidateHeader();
@@ -263,13 +367,61 @@ namespace PathGrid.UI
             {
                 var list = new List<Item>();
                 if (!IsHandleCreated) return list;
-                int count = Send(LVM_GETSELECTEDCOUNT, 0, 0);
+                int count = SelectedCount;
                 if (count <= 0) return list;
                 if (count == _shown.Length) { list.AddRange(_shown); return list; }
-                for (int i = Next(-1, LVNI_SELECTED); i >= 0 && i < _shown.Length; i = Next(i, LVNI_SELECTED))
-                    list.Add(_shown[i]);
+                Marking k = _marking;
+                if (k == null)
+                {
+                    for (int i = Next(-1, LVNI_SELECTED); i >= 0 && i < _shown.Length; i = Next(i, LVNI_SELECTED))
+                        list.Add(_shown[i]);
+                    return list;
+                }
+                // marcação em fatias a caminho: a linha que ainda vai mudar vale pelo destino; as outras, pelo controle
+                int sel = Next(-1, LVNI_SELECTED);
+                for (int i = 0; i < _shown.Length; i++)
+                {
+                    bool on = sel == i;
+                    if (on) sel = Next(i, LVNI_SELECTED);
+                    if (k.Mask[i]) on = k.Select;
+                    if (on) list.Add(_shown[i]);
+                }
                 return list;
             }
+        }
+
+        // Quantos estão selecionados, sem percorrer a lista (com a marcação em fatias a caminho, já como vai ficar).
+        public int SelectedCount
+        {
+            get
+            {
+                if (!IsHandleCreated) return 0;
+                int count = Send(LVM_GETSELECTEDCOUNT, 0, 0);
+                Marking k = _marking;
+                // cada linha que falta muda de estado: MarkRows só recebe as que estão do outro lado
+                if (k != null) count += k.Select ? k.Rows.Count - k.Next : k.Next - k.Rows.Count;
+                return count;
+            }
+        }
+
+        // Soma os tamanhos dos arquivos selecionados a partir da linha row, por no máximo budgetMs; devolve false se parou
+        // antes do fim (row diz onde continuar). Para a linha de estado não prender a interface com seleções enormes.
+        public bool SumSelected(ref int row, ref long size, ref bool files, int budgetMs)
+        {
+            if (!IsHandleCreated) { row = _shown.Length; return true; }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            int n = _shown.Length;
+            while (row < n)
+            {
+                if (RowSelected(row))
+                {
+                    Item it = _shown[row];
+                    if (!it.IsDir) { size += Math.Max(0, it.Size); files = true; }
+                }
+                row++;
+                if ((row & 63) == 0 && clock.ElapsedMilliseconds >= budgetMs) return row >= n;
+            }
+            return true;
         }
 
         public Item FocusedItemOrNull
@@ -290,6 +442,7 @@ namespace PathGrid.UI
             for (int i = 0; i < _shown.Length; i++)
             {
                 if (!string.Equals(_shown[i].Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (_tiles) return TileNameBounds(i);
                 Rectangle row = GetItemRect(i);
                 int x = row.X + Theme.S(32);   // o mesmo recuo de DrawName: margem, ícone e espaço
                 return new Rectangle(x, row.Y, Math.Max(0, row.X + Columns[ColName].Width - Theme.S(6) - x), row.Height);
@@ -302,7 +455,7 @@ namespace PathGrid.UI
         {
             get
             {
-                if (!IsHandleCreated) return 0;
+                if (!IsHandleCreated || _tiles) return 0;   // nos modos com ícones não há cabeçalho
                 RECT hr;
                 IntPtr header = SendMessage(Handle, LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
                 return header != IntPtr.Zero && IsWindowVisible(header) && GetWindowRect(header, out hr) ? hr.Bottom - hr.Top : 0;
@@ -316,8 +469,13 @@ namespace PathGrid.UI
         {
             index = -1;
             if (!IsHandleCreated || client.Y < HeaderBottom) return null;
-            var hit = new LVHITTESTINFO { x = client.X, y = client.Y };
-            int i = (int)(long)SendMessage(Handle, LVM_SUBITEMHITTEST, IntPtr.Zero, ref hit);
+            int i;
+            if (_tiles) i = TileAt(client);
+            else
+            {
+                var hit = new LVHITTESTINFO { x = client.X, y = client.Y };
+                i = (int)(long)SendMessage(Handle, LVM_SUBITEMHITTEST, IntPtr.Zero, ref hit);
+            }
             if (i < 0 || i >= _shown.Length) return null;
             index = i;
             return _shown[i];
@@ -350,14 +508,24 @@ namespace PathGrid.UI
             for (int i = 0; i < _shown.Length; i++)
                 if (string.Equals(_shown[i].Name, name, StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
             if (idx < 0) return;
+            DropMarking();
             SetState(-1, 0, LVIS_SELECTED);
             FocusOn(idx, true);
+        }
+
+        // Só o foco (e a rolagem até ele), sem mexer na seleção: uma aba reaberta volta ao item em que se estava.
+        public void FocusByName(string name)
+        {
+            if (!IsHandleCreated || name == null) return;
+            for (int i = 0; i < _shown.Length; i++)
+                if (string.Equals(_shown[i].Name, name, StringComparison.OrdinalIgnoreCase)) { FocusOn(i, false); return; }
         }
 
         // Curingas * e ?, sem diferenciar caixa. A seleção passa a ser exatamente o que casa.
         public void SelectMatching(string pattern)
         {
             if (!IsHandleCreated) return;
+            DropMarking();
             SetState(-1, 0, LVIS_SELECTED);
             if (string.IsNullOrEmpty(pattern)) return;
             var re = new Regex("^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$",
@@ -365,8 +533,26 @@ namespace PathGrid.UI
             var hits = new List<int>();
             for (int i = 0; i < _shown.Length; i++)
                 if (re.IsMatch(_shown[i].Name ?? "")) hits.Add(i);
+            SelectRows(hits);
+        }
+
+        // A seleção passa a ser exatamente os itens com estes nomes (o conjunto diz se diferencia maiúsculas).
+        public void SelectNames(ICollection<string> names)
+        {
+            if (!IsHandleCreated) return;
+            DropMarking();
+            SetState(-1, 0, LVIS_SELECTED);
+            if (names == null || names.Count == 0) return;
+            var hits = new List<int>();
+            for (int i = 0; i < _shown.Length; i++)
+                if (names.Contains(_shown[i].Name ?? "")) hits.Add(i);
+            SelectRows(hits);
+        }
+
+        // hits: em ordem crescente, com a seleção já vazia.
+        void SelectRows(List<int> hits)
+        {
             if (hits.Count == 0) return;
-            BeginUpdate();
             _bulk = true;
             try
             {
@@ -375,18 +561,17 @@ namespace PathGrid.UI
                 {
                     // marca o lado menor: tudo numa mensagem, depois desmarca o que não casa
                     SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+                    var rest = new List<int>(_shown.Length - hits.Count);
                     int h = 0;
                     for (int i = 0; i < _shown.Length; i++)
                         if (h < hits.Count && hits[h] == i) h++;
-                        else SetState(i, 0, LVIS_SELECTED);
+                        else rest.Add(i);
+                    MarkRows(rest, false);
                 }
-                else foreach (int i in hits) SetState(i, LVIS_SELECTED, LVIS_SELECTED);
+                else MarkRows(hits, true);
             }
-            finally
-            {
-                _bulk = false;
-                EndUpdate();
-            }
+            finally { _bulk = false; }
+            Invalidate();
             OnSelectedIndexChanged(EventArgs.Empty);   // um aviso só, no lugar de um por linha
             FocusOn(hits[0], false);
         }
@@ -394,7 +579,110 @@ namespace PathGrid.UI
         // Uma mensagem só, para qualquer quantidade de itens.
         public void SelectAll()
         {
+            DropMarking();
             if (IsHandleCreated && _shown.Length > 0) SetState(-1, LVIS_SELECTED, LVIS_SELECTED);
+        }
+
+        // ------------------------------------------------------------ marcação em fatias
+
+        // Marcar uma linha custa uns 26 µs dentro do controle do Windows, e milhares delas prendiam a interface por
+        // centenas de ms. Aqui as primeiras são marcadas na hora e o resto em fatias de Tuning.MarkSliceMs, uma a cada
+        // batida de um Timer (que só roda quando não há tecla, clique nem pintura à espera). Enquanto isso a seleção já
+        // vale como vai ficar: o desenho (RowSelected) e quem lê a seleção (SelectedItemsList, SelectedCount) consultam
+        // Mask para as linhas que faltam. O que mexe na seleção do controle por conta própria (teclado e mouse na lista)
+        // termina a marcação antes (FinishMarking); o que refaz a seleção inteira a abandona (DropMarking).
+        sealed class Marking
+        {
+            public List<int> Rows;                     // linhas a levar para Select; todas estão do outro lado
+            public int Next;                           // a primeira que falta
+            public bool Select;
+            public System.Collections.BitArray Mask;   // true: a linha ainda falta
+        }
+
+        Marking _marking;
+        Timer _markTimer;
+
+        internal bool MarkingPending { get { return _marking != null; } }
+
+        // rows: em ordem crescente, todas no estado contrário de select.
+        void MarkRows(List<int> rows, bool select)
+        {
+            DropMarking();
+            if (rows.Count == 0) return;
+            var k = new Marking { Rows = rows, Select = select, Mask = new System.Collections.BitArray(_shown.Length) };
+            foreach (int r in rows) k.Mask[r] = true;
+            _marking = k;
+            MarkSlice(Tuning.MarkSliceMs);
+            if (_marking == null) return;
+            if (_markTimer == null)
+            {
+                _markTimer = new Timer { Interval = 1 };
+                _markTimer.Tick += delegate
+                {
+                    UiTrace.Begin("marcação em fatias");
+                    try { MarkSlice(Tuning.MarkSliceMs); }
+                    finally { UiTrace.End(); }
+                };
+            }
+            _markTimer.Start();
+        }
+
+        // budgetMs < 0: até o fim.
+        void MarkSlice(int budgetMs)
+        {
+            Marking k = _marking;
+            if (k == null || !IsHandleCreated)
+            {
+                DropMarking();
+                return;
+            }
+            if (_inMarkSlice) return;   // chamado de dentro de uma fatia: a de fora continua (ou para, se a marcação foi trocada)
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            uint state = k.Select ? LVIS_SELECTED : 0;
+            bool was = _bulk;
+            _bulk = true;   // o aviso de cada linha é calado: quem pediu a marcação já avisou, com a seleção como vai ficar
+            _inMarkSlice = true;
+            try
+            {
+                // SetState é síncrono e o controle devolve avisos na hora: se algo nesse caminho trocou ou abandonou a
+                // marcação (MarkRows, DropMarking), esta fatia para e não mexe na nova.
+                while (ReferenceEquals(_marking, k) && k.Next < k.Rows.Count)
+                {
+                    int r = k.Rows[k.Next];
+                    k.Mask[r] = false;   // antes de marcar: quem ler a linha de dentro do aviso já pergunta ao controle
+                    k.Next++;
+                    SetState(r, state, LVIS_SELECTED);
+#if DEV
+                    Action hook = SliceHook;
+                    if (hook != null) hook();
+#endif
+                    if (budgetMs >= 0 && (k.Next & 31) == 0 && clock.ElapsedMilliseconds >= budgetMs) break;
+                }
+            }
+            finally
+            {
+                _bulk = was;
+                _inMarkSlice = false;
+            }
+            if (ReferenceEquals(_marking, k) && k.Next >= k.Rows.Count) DropMarking();
+        }
+
+        bool _inMarkSlice;
+#if DEV
+        // Para o condutor de teste: chamado depois de cada linha marcada numa fatia (força a reentrância).
+        internal Action SliceHook;
+#endif
+
+        // Dentro de uma fatia não faz nada: MarkSlice não reentra.
+        void FinishMarking()
+        {
+            if (_marking != null) MarkSlice(-1);
+        }
+
+        void DropMarking()
+        {
+            _marking = null;
+            if (_markTimer != null) _markTimer.Stop();
         }
 
         void FocusOn(int idx, bool select)
@@ -435,6 +723,7 @@ namespace PathGrid.UI
             if (e.Button != MouseButtons.Left || _rootInfo != null) return;
             IList<Item> sel = SelectedItemsList;
             if (sel.Count == 0) return;
+            if (DevicePath.Is(sel[0].Path)) return;   // um item de aparelho não é um arquivo que outro programa consiga abrir
             var paths = new List<string>(sel.Count);
             foreach (Item it in sel) paths.Add(it.Path);
             try { DoDragDrop(ClipboardFiles.ForDrag(paths), DragDropEffects.Copy | DragDropEffects.Move); }
@@ -450,6 +739,7 @@ namespace PathGrid.UI
                 e.SuppressKeyPress = true;
                 return;
             }
+            FinishMarking();   // a tecla pode mexer na seleção do controle: ele precisa estar com ela inteira
             base.OnKeyDown(e);
         }
 
@@ -575,13 +865,63 @@ namespace PathGrid.UI
             if (h != null) h(_model.Key, _model.Ascending);
         }
 
+        // O menu Classificar: a ordem pedida, sem a regra de inverter do clique no cabeçalho.
+        internal SortKey CurrentKey { get { return _held ? _heldKey : _sorting != null ? _sorting.Key : _model.Key; } }
+        internal bool CurrentAscending { get { return _held ? _heldAsc : _sorting != null ? _sorting.Ascending : _model.Ascending; } }
+        internal void SortBy(SortKey key, bool ascending)
+        {
+            if (_rootInfo != null) return;   // "Este Computador" fica na ordem de Roots.List
+            Sort(key, ascending);
+        }
+
+        public void ClearSelection()
+        {
+            DropMarking();
+            if (IsHandleCreated) SetState(-1, 0, LVIS_SELECTED);
+        }
+
+        // Troca o que está selecionado pelo que não está. Marca sempre o lado menor, linha a linha (ver _bulk).
+        public void InvertSelection()
+        {
+            if (!IsHandleCreated || _shown.Length == 0) return;
+            // a seleção de agora, linha a linha (com uma marcação a caminho, como ela vai ficar)
+            var on = new bool[_shown.Length];
+            int count = 0;
+            for (int i = Next(-1, LVNI_SELECTED); i >= 0 && i < on.Length; i = Next(i, LVNI_SELECTED)) on[i] = true;
+            Marking k = _marking;
+            for (int i = 0; i < on.Length; i++)
+            {
+                if (k != null && k.Mask[i]) on[i] = k.Select;
+                if (on[i]) count++;
+            }
+            if (count == 0) { SelectAll(); return; }
+            if (count == _shown.Length) { ClearSelection(); return; }
+            DropMarking();
+            _bulk = true;
+            try
+            {
+                // o lado menor linha a linha: quem estava selecionado sai (depois de tudo marcado), ou quem não estava entra
+                bool few = count <= _shown.Length / 2;
+                SetState(-1, few ? LVIS_SELECTED : 0, LVIS_SELECTED);
+                var rows = new List<int>(few ? count : _shown.Length - count);
+                for (int i = 0; i < on.Length; i++)
+                    if (on[i] == few) rows.Add(i);
+                MarkRows(rows, !few);
+            }
+            finally { _bulk = false; }
+            Invalidate();
+            OnSelectedIndexChanged(EventArgs.Empty);
+        }
+
 #if DEV
         // Para o condutor de teste: o mesmo caminho do clique no cabeçalho da coluna.
         internal void ClickHeader(int column) { OnColumnClick(new ColumnClickEventArgs(column)); }
 
+
         // Para o condutor de teste: foco, marca de seleção (âncora do Shift) e seleção, como o controle os tem agora.
         internal string FocusState()
         {
+            FinishMarking();
             int f = Next(-1, LVNI_FOCUSED), mark = Send(LVM_FIRST + 66 /*LVM_GETSELECTIONMARK*/, 0, 0);
             int sel = Send(LVM_GETSELECTEDCOUNT, 0, 0), first = Next(-1, LVNI_SELECTED);
             Func<int, string> at = delegate(int i) { return i >= 0 && i < _shown.Length ? i + " (" + _shown[i].Name + ")" : i.ToString(); };
@@ -609,8 +949,8 @@ namespace PathGrid.UI
                 BeginInvoke((Action)delegate
                 {
                     if (IsDisposed || !IsHandleCreated) return;
-                    int top = Math.Max(0, Send(LVM_GETTOPINDEX, 0, 0));
-                    int end = Math.Min(_shown.Length, top + Send(LVM_GETCOUNTPERPAGE, 0, 0) + 2);
+                    int top, end;
+                    VisibleRange(out top, out end);
                     for (int i = top; i < end; i++)
                         if (string.Equals(_shown[i].Path, path, StringComparison.OrdinalIgnoreCase))
                             Invalidate(GetItemRect(i));
@@ -662,6 +1002,14 @@ namespace PathGrid.UI
                 int others = Columns[ColSize].Width + Columns[ColDate].Width + Columns[ColType].Width;
                 int w = Math.Max(Theme.S(160), ClientSize.Width - others - 1);
                 if (Columns[ColName].Width != w) Columns[ColName].Width = w;
+                // As colunas cabem e o controle ainda mostra a barra horizontal: ela apareceu quando a barra vertical
+                // entrou (com a lista crescendo) e o ajuste das colunas, feito com o desenho desligado, não a tirou.
+                else if (IsHandleCreated && w + others <= ClientSize.Width && (GetWindowLongPtr(Handle, GWL_STYLE).ToInt64() & WS_HSCROLL) != 0)
+                {
+                    // só uma largura diferente faz o controle refazer a conta da rolagem
+                    Send(LVM_SETCOLUMNWIDTH, ColName, w - 1);
+                    Send(LVM_SETCOLUMNWIDTH, ColName, w);
+                }
             }
             finally { _fitting = false; }
         }
@@ -672,7 +1020,7 @@ namespace PathGrid.UI
         {
             Palette p = Theme.P;
             Graphics g = e.Graphics;
-            using (var b = new SolidBrush(p.Card)) g.FillRectangle(b, e.Bounds);
+            using (var b = new SolidBrush(CardNow)) g.FillRectangle(b, e.Bounds);
             using (var pen = new Pen(p.Border))
             {
                 g.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
@@ -695,17 +1043,20 @@ namespace PathGrid.UI
             }
         }
 
-        protected override void OnDrawItem(DrawListViewItemEventArgs e) { }
-
         protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
         {
             Palette p = Theme.P;
             Graphics g = e.Graphics;
             Rectangle cell = e.Bounds;
             int index = e.ItemIndex;
-            bool sel = index >= 0 && (Send(LVM_GETITEMSTATE, index, (int)LVIS_SELECTED) & (int)LVIS_SELECTED) != 0;
+            bool sel = RowSelected(index);
             bool drop = index >= 0 && index == _dropRow;   // destino de um arrastar: tinta azul e contorno
-            using (var b = new SolidBrush(drop ? Mix(p.Blue, p.Card, 0.22) : sel ? p.CardHi : p.Card)) g.FillRectangle(b, cell);
+            Color card = CardNow;
+            Color rowBg = index % 2 == 1 ? Theme.Mix(card, p.Text, 0.03f) : card;   // listras discretas ajudam a seguir a linha
+            using (var b = new SolidBrush(drop ? Mix(p.Blue, card, 0.22) : rowBg)) g.FillRectangle(b, cell);
+            bool strong = sel && !drop && _activeLook;   // seleção do painel ativo: azul cheio, texto branco
+            bool dim = sel && !drop && !_activeLook && p.SelDimSolid;   // seleção do outro painel num tom escuro: texto claro
+            if (sel && !drop) DrawSelection(g, cell, e.ColumnIndex, index, strong ? p.Blue : p.SelDim);
             if (drop)
                 using (var pen = new Pen(p.Blue))
                 {
@@ -722,13 +1073,15 @@ namespace PathGrid.UI
             {
                 bool hidden = (it.Flags & ItemFlags.Hidden) != 0;
                 Color main = hidden ? p.Text3 : p.Text, second = hidden ? p.Text3 : p.Text2;
+                if (strong) { main = Color.White; second = Theme.Mix(Color.White, p.Blue, 0.22f); }
+                else if (dim) { main = Color.White; second = Theme.Mix(Color.White, p.SelDim, 0.15f); }
                 RootEntry root = _rootInfo != null ? _rootInfo(it) : null;
                 int pad = Theme.S(10);
                 TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
                 switch (e.ColumnIndex)
                 {
                     case ColName:
-                        DrawName(g, it, cell, main, second);
+                        DrawName(g, it, cell, main, second, strong || dim);
                         break;
                     case ColSize:
                         if (root != null) DrawUsage(g, root, cell, second);
@@ -741,7 +1094,7 @@ namespace PathGrid.UI
                             new Rectangle(cell.X + pad, cell.Y, cell.Width - 2 * pad, cell.Height), flags);
                         break;
                     case ColType:
-                        Theme.Text(g, root != null ? KindText(root.Kind) : TypeText(it), Theme.F(9f), second,
+                        Theme.Text(g, root != null ? KindText(root.Kind) : _searchBase != null ? FolderText(it) : TypeText(it), Theme.F(9f), second,
                             new Rectangle(cell.X + pad, cell.Y, cell.Width - 2 * pad, cell.Height), flags);
                         break;
                 }
@@ -749,7 +1102,88 @@ namespace PathGrid.UI
             catch (Exception) { }   // uma linha estranha não pode derrubar a pintura da lista
         }
 
-        void DrawName(Graphics g, Item it, Rectangle cell, Color main, Color second)
+        bool _activeLook;
+
+        // O painel ativo mostra a seleção em azul e a lista no cartão claro; o outro, a seleção em cinza e o cartão apagado.
+        internal bool ActiveLook
+        {
+            get { return _activeLook; }
+            set
+            {
+                if (_activeLook == value) return;
+                _activeLook = value;
+                if (BackColor != CardNow) BackColor = CardNow;
+                Invalidate();
+                InvalidateHeader();
+            }
+        }
+
+        // O fundo da lista agora: o cartão do painel ativo ou o do outro.
+        internal Color CardNow { get { return _activeLook ? Theme.P.Card : Theme.P.CardDim; } }
+
+        // Com a marcação em fatias a caminho, a linha que ainda falta já conta como vai ficar.
+        bool RowSelected(int i)
+        {
+            if (i < 0 || i >= _shown.Length) return false;
+            Marking k = _marking;
+            if (k != null && k.Mask[i]) return k.Select;
+            return (Send(LVM_GETITEMSTATE, i, (int)LVIS_SELECTED) & (int)LVIS_SELECTED) != 0;
+        }
+
+        // A seleção é uma faixa arredondada, recuada das bordas; linhas vizinhas selecionadas se juntam num bloco só.
+        // Cada célula desenha o seu pedaço: o retângulo arredondado passa dos lados que não são ponta, e o recorte esconde.
+        void DrawSelection(Graphics g, Rectangle cell, int col, int index, Color fill)
+        {
+            int inset = Theme.S(5), far = Theme.S(16);
+            bool first = col == 0, last = col == Columns.Count - 1;
+            int left = first ? cell.X + inset : cell.X - far, right = last ? cell.Right - inset : cell.Right + far;
+            int top = RowSelected(index - 1) ? cell.Y - far : cell.Y, bottom = RowSelected(index + 1) ? cell.Bottom + far : cell.Bottom;
+            var state = g.Save();
+            g.SetClip(cell);
+            Theme.Hq(g);
+            Theme.FillRound(g, fill, new RectangleF(left, top, right - left, bottom - top), Theme.Sf(6));
+            g.Restore(state);
+        }
+
+        // A marca da comparação, encostada no fim da célula do nome: um ponto colorido e o texto. Devolve a largura que
+        // ela ocupou (o nome fica com o resto). Sem espaço para o texto, fica só o ponto.
+        int DrawCompareMark(Graphics g, Item it, Rectangle cell, int nameX, bool strong)
+        {
+            Func<Item, CompareRow> mark = _compareMark;
+            if (mark == null || _rootInfo != null) return 0;
+            CompareRow row = mark(it);
+            if (row == null) return 0;
+            Palette p = Theme.P;
+            Color c;
+            switch (row.State)
+            {
+                case CompareState.Same: c = p.Ok; break;
+                case CompareState.Different: c = p.Warn; break;
+                case CompareState.OnlyLeft:
+                case CompareState.OnlyRight: c = p.Blue; break;
+                case CompareState.Folder: c = p.Text3; break;
+                default: c = p.Danger; break;
+            }
+            if (strong) c = Color.White;   // sobre a seleção azul do painel ativo (ou a escura do outro, no tema claro)
+            string label = FolderCompare.Label(row, _compareLeft);
+            Font f = Theme.F(8.5f);
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+            int textW;
+            if (!MarkWidths.TryGetValue(label, out textW))
+                MarkWidths[label] = textW = TextRenderer.MeasureText(g, label, f, cell.Size, flags | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
+            int dot = Theme.S(7), gap = Theme.S(5), pad = Theme.S(8);
+            bool text = cell.Right - nameX - (dot + gap + textW + 2 * pad) >= Theme.S(90);
+            int w = text ? dot + gap + textW + 2 * pad : dot + 2 * pad;
+            int x = cell.Right - w + pad;
+            var state = g.Save();
+            Theme.Hq(g);
+            using (var b = new SolidBrush(c)) g.FillEllipse(b, x, cell.Y + (cell.Height - dot) / 2f, dot, dot);
+            g.Restore(state);
+            if (text) Theme.Text(g, label, f, c, new Rectangle(x + dot + gap, cell.Y, textW + 1, cell.Height), flags);
+            return w;
+        }
+
+        void DrawName(Graphics g, Item it, Rectangle cell, Color main, Color second, bool strong)
         {
             int x = cell.X + Theme.S(8), icon = Theme.S(16);
             UiTrace.Begin("ícone");
@@ -759,7 +1193,8 @@ namespace PathGrid.UI
             x += icon + Theme.S(8);
             bool cloud = (it.Flags & ItemFlags.CloudOnly) != 0;
             int cloudW = cloud ? Theme.S(22) : 0;
-            var r = new Rectangle(x, cell.Y, Math.Max(0, cell.Right - x - Theme.S(6) - cloudW), cell.Height);
+            int markW = DrawCompareMark(g, it, cell, x, strong);
+            var r = new Rectangle(x, cell.Y, Math.Max(0, cell.Right - x - Theme.S(6) - cloudW - markW), cell.Height);
             TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
             string name = it.Name ?? "";
             Font f = Theme.F(9.5f);
@@ -783,7 +1218,7 @@ namespace PathGrid.UI
             var bar = new Rectangle(cell.X + pad, cell.Bottom - barH - Theme.S(4), cell.Width - 2 * pad, barH);
             if (bar.Width <= 0) return;
             double used = 1.0 - Math.Max(0, Math.Min(root.Total, root.Free)) / (double)root.Total;
-            using (var b = new SolidBrush(Theme.P.Border)) g.FillRectangle(b, bar);
+            using (var b = new SolidBrush(Theme.P.Track)) g.FillRectangle(b, bar);
             Color fill = root.Free < root.Total / 10 ? Theme.P.Danger : Theme.P.Blue;
             using (var b = new SolidBrush(fill)) g.FillRectangle(b, bar.X, bar.Y, (int)Math.Round(bar.Width * used), bar.Height);
         }
@@ -803,9 +1238,31 @@ namespace PathGrid.UI
             try
             {
                 DateTime local = (utc.Kind == DateTimeKind.Local ? utc : DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToLocalTime();
+                DateTime today = DateTime.Today;
+                if (local.Date == today) return "Hoje " + local.ToString("HH:mm", CultureInfo.InvariantCulture);
+                if (local.Date == today.AddDays(-1)) return "Ontem " + local.ToString("HH:mm", CultureInfo.InvariantCulture);
                 return local.ToString("dd/MM/yyyy HH:mm", CultureInfo.InvariantCulture);
             }
             catch (Exception) { return ""; }
+        }
+
+        // Resultados de busca: onde o item está, a partir da pasta da busca. Um texto por pasta (os itens de uma pasta
+        // partilham o mesmo Dir), guardado enquanto a pasta da busca for a mesma.
+        readonly Dictionary<string, string> _folderTexts = new Dictionary<string, string>(StringComparer.Ordinal);
+        string _folderTextsBase;
+
+        string FolderText(Item it)
+        {
+            string root = _searchBase;
+            if (root == null) return "";
+            if (!ReferenceEquals(root, _folderTextsBase) || _folderTexts.Count > 4096)
+            {
+                _folderTexts.Clear();
+                _folderTextsBase = root;
+            }
+            string dir = SearchRules.FolderOf(it), text;
+            if (!_folderTexts.TryGetValue(dir, out text)) _folderTexts[dir] = text = SearchRules.RelativeFolder(root, dir);
+            return text;
         }
 
         static string TypeText(Item it)
@@ -813,8 +1270,26 @@ namespace PathGrid.UI
             if (it.IsDir) return "Pasta";
             string stem, ext;
             PathUtil.SplitExt(it.Name ?? "", out stem, out ext);
-            return ext.Length == 0 ? "Arquivo" : ext.Substring(1).ToUpperInvariant();
+            if (ext.Length == 0) return "Arquivo";
+            string known;
+            return KnownTypes.TryGetValue(ext.Substring(1), out known) ? known : "Arquivo " + ext.Substring(1).ToUpperInvariant();
         }
+
+        // Nomes para os tipos mais comuns, sem perguntar ao Windows (isso tocaria o disco na thread da interface).
+        static readonly Dictionary<string, string> KnownTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "txt", "Texto" }, { "md", "Texto Markdown" }, { "log", "Registro" }, { "pdf", "Documento PDF" },
+            { "doc", "Documento do Word" }, { "docx", "Documento do Word" }, { "xls", "Planilha do Excel" }, { "xlsx", "Planilha do Excel" },
+            { "ppt", "Apresentação" }, { "pptx", "Apresentação" }, { "csv", "Planilha CSV" },
+            { "jpg", "Imagem JPEG" }, { "jpeg", "Imagem JPEG" }, { "png", "Imagem PNG" }, { "gif", "Imagem GIF" }, { "heic", "Imagem HEIC" },
+            { "webp", "Imagem WebP" }, { "bmp", "Imagem BMP" }, { "svg", "Imagem SVG" }, { "ico", "Ícone" },
+            { "mp4", "Vídeo MP4" }, { "mkv", "Vídeo MKV" }, { "mov", "Vídeo MOV" }, { "avi", "Vídeo AVI" },
+            { "mp3", "Áudio MP3" }, { "wav", "Áudio WAV" }, { "flac", "Áudio FLAC" }, { "m4a", "Áudio M4A" },
+            { "zip", "Arquivo ZIP" }, { "rar", "Arquivo RAR" }, { "7z", "Arquivo 7z" }, { "iso", "Imagem de disco" },
+            { "exe", "Aplicativo" }, { "msi", "Instalador" }, { "lnk", "Atalho" }, { "dll", "Biblioteca" },
+            { "bat", "Script" }, { "cmd", "Script" }, { "ps1", "Script PowerShell" }, { "json", "Dados JSON" }, { "xml", "Dados XML" },
+            { "html", "Página da web" }, { "htm", "Página da web" }, { "cs", "Código C#" }, { "js", "Código JavaScript" }, { "py", "Código Python" }
+        };
 
         static string KindText(RootKind k)
         {
@@ -824,6 +1299,7 @@ namespace PathGrid.UI
                 case RootKind.Removable: return "Removível";
                 case RootKind.Network: return "Rede";
                 case RootKind.Favorite: return "Favorito";
+                case RootKind.Device: return "Aparelho";
                 default: return "Pasta";
             }
         }
@@ -832,8 +1308,9 @@ namespace PathGrid.UI
 
         public void ApplyTheme(Color surface)
         {
-            BackColor = Theme.P.Card;
+            BackColor = CardNow;
             ForeColor = Theme.P.Text;
+            MarkWidths.Clear();   // as larguras medidas valem para a fonte e a escala de antes
             Theme.NativeTheme(this);
             if (IsHandleCreated)
             {
@@ -846,11 +1323,13 @@ namespace PathGrid.UI
             InvalidateHeader();
         }
 
-        public Color Surface { get { return Theme.P.Card; } }
+        public Color Surface { get { return CardNow; } }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            DropMarking();   // controle novo: o que faltava marcar valia para o anterior
+            if (_tiles) SetTileMetrics();
             ApplyTheme(Theme.P.Card);
             FitColumns();
         }
@@ -861,6 +1340,10 @@ namespace PathGrid.UI
             {
                 Icons.Loaded -= OnIconLoaded;
                 Icons.ExtensionLoaded -= OnExtensionIconLoaded;
+                ThumbShell.TypeIconLoaded -= OnExtensionIconLoaded;
+                ThumbsDispose();
+                _marking = null;
+                if (_markTimer != null) _markTimer.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -905,6 +1388,19 @@ namespace PathGrid.UI
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, ref LVITEM l);
         [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr h, IntPtr rect, bool erase);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+        const int GWL_STYLE = -16, LVM_SETCOLUMNWIDTH = 0x1000 + 30;
+#if DEV
+        [StructLayout(LayoutKind.Sequential)] struct SCROLLINFO { public int cbSize, fMask, nMin, nMax, nPage, nPos, nTrackPos; }
+        [DllImport("user32.dll")] static extern bool GetScrollInfo(IntPtr h, int bar, ref SCROLLINFO si);
+        internal string ScrollDiag()
+        {
+            var si = new SCROLLINFO { cbSize = 28, fMask = 0x17 };
+            bool ok = GetScrollInfo(Handle, 0, ref si);
+            return "estilo H=" + ((GetWindowLongPtr(Handle, GWL_STYLE).ToInt64() & WS_HSCROLL) != 0) + " info=" + ok + " min " + si.nMin + " max " + si.nMax + " page " + si.nPage + " pos " + si.nPos + " cliente " + ClientSize;
+        }
+#endif
+        const long WS_HSCROLL = 0x00100000;
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string idList);
 
         int Send(int msg, int w, int l)
@@ -923,8 +1419,15 @@ namespace PathGrid.UI
 
         void ScrollToTop(int index)
         {
-            int cur = Send(LVM_GETTOPINDEX, 0, 0);
+            int cur = TopIndex();
             if (index == cur || index < 0) return;
+            if (_tiles)
+            {
+                // a grade rola em pixels: a distância entre a fileira do item e a que está no topo
+                Rectangle a, b;
+                if (ItemRect(index, LVIR_ICON, out a) && ItemRect(Math.Max(cur, 0), LVIR_ICON, out b) && a.Y != b.Y) Send(LVM_SCROLL, 0, a.Y - b.Y);
+                return;
+            }
             int rowH = GetItemRect(0).Height;
             if (rowH > 0) Send(LVM_SCROLL, 0, (index - cur) * rowH);
         }
@@ -933,8 +1436,14 @@ namespace PathGrid.UI
         // pintura e cobre essa área ainda dentro do buffer duplo, sem piscar.
         protected override void WndProc(ref Message m)
         {
+            // o clique mexe na seleção do controle: ele precisa estar com ela inteira
+            if (_marking != null && (m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_MBUTTONDOWN))
+                FinishMarking();
+            if (_tiles && (m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK || m.Msg == WM_RBUTTONDOWN || m.Msg == WM_MBUTTONDOWN || m.Msg == WM_LBUTTONUP))
+                m.LParam = TileMouse(m.LParam);
             if (m.Msg == WM_CONTEXTMENU)
             {
+                FinishMarking();
                 OnMenuKeyOrClick(m.LParam);
                 return;
             }
@@ -964,6 +1473,13 @@ namespace PathGrid.UI
                     }
                 }
             }
+            if (m.Msg == WM_NOTIFY && DrawHeaderItem(ref m)) return;
+            if (m.Msg == WM_PAINT && _holdPaint)
+            {
+                ValidateRect(Handle, IntPtr.Zero);
+                m.Result = IntPtr.Zero;
+                return;
+            }
             if (m.Msg == WM_PAINT)
             {
                 UiTrace.Begin("pintura da lista");
@@ -976,9 +1492,33 @@ namespace PathGrid.UI
             {
                 Action h = Scrolled;
                 if (h != null) h();
+                PumpSoon();   // o que saiu da tela deixa a fila das miniaturas
             }
         }
 
+        // O cabeçalho pede o desenho de cada coluna. O Windows Forms, antes de chamar OnDrawColumnHeader, cria uma fonte a
+        // partir da do cabeçalho (Font.FromHfont), e a primeira criação assim carrega a tabela de todas as fontes instaladas
+        // no GDI+ (ver Theme). O desenho daqui não usa essa fonte: o pedido é atendido aqui, com o mesmo OnDrawColumnHeader.
+        // true: desenhado, e a resposta já está em m.Result.
+        bool DrawHeaderItem(ref Message m)
+        {
+            var hdr = (NMHDR)Marshal.PtrToStructure(m.LParam, typeof(NMHDR));
+            if (hdr.code != NM_CUSTOMDRAW || hdr.hwndFrom == Handle) return false;
+            if (hdr.hwndFrom != SendMessage(Handle, LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero)) return false;
+            var cd = (NMCUSTOMDRAW)Marshal.PtrToStructure(m.LParam, typeof(NMCUSTOMDRAW));
+            if (cd.dwDrawStage != CDDS_ITEMPREPAINT) return false;   // o pedido inicial segue para o Windows Forms
+            int col = (int)cd.dwItemSpec.ToUInt64();
+            if (col < 0 || col >= Columns.Count) return false;
+            using (Graphics g = Graphics.FromHdc(cd.hdc))
+                OnDrawColumnHeader(new DrawListViewColumnHeaderEventArgs(g, Rectangle.FromLTRB(cd.rc.Left, cd.rc.Top, cd.rc.Right, cd.rc.Bottom), col,
+                    Columns[col], (ListViewItemStates)cd.uItemState, ForeColor, BackColor, Font));
+            m.Result = new IntPtr(CDRF_SKIPDEFAULT);
+            return true;
+        }
+
+        const int WM_NOTIFY = 0x4E, CDDS_ITEMPREPAINT = 0x10001, CDRF_SKIPDEFAULT = 4;
+        const int WM_LBUTTONUP = 0x202;
+        const int WM_LBUTTONDOWN = 0x201, WM_LBUTTONDBLCLK = 0x203, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207;
         const int WM_PAINT = 0x0F, WM_HSCROLL = 0x114, WM_VSCROLL = 0x115, WM_MOUSEWHEEL = 0x20A, WM_CONTEXTMENU = 0x7B;
         // Pelo mouse: o item sob o cursor entra na seleção (sozinho, se não estava nela); no vazio, a seleção sai e o menu
         // é o da pasta. Pelo teclado (-1, -1): a seleção como está, com o menu na linha em foco.
@@ -1019,6 +1559,7 @@ namespace PathGrid.UI
 
         void PaintEmptyArea(IntPtr hdc)
         {
+            if (_tiles) return;   // sem colunas, nada a cobrir
             try
             {
                 int top;
@@ -1031,7 +1572,7 @@ namespace PathGrid.UI
                 }
                 if (top >= ClientSize.Height) return;
                 using (Graphics g = Graphics.FromHdc(hdc))
-                using (var b = new SolidBrush(Theme.P.Card))
+                using (var b = new SolidBrush(CardNow))
                     g.FillRectangle(b, 0, Math.Max(0, top), ClientSize.Width, ClientSize.Height - Math.Max(0, top));
             }
             catch (Exception) { }

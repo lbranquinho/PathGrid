@@ -9,7 +9,9 @@ namespace PathGrid.UI
 {
     public sealed class MainForm : Form
     {
-        public Pane LeftPane, RightPane;
+        // Cada lado tem as suas abas; LeftPane e RightPane são os painéis das abas que estão na frente.
+        public Pane LeftPane { get { return _left.Current; } }
+        public Pane RightPane { get { return _right.Current; } }
         public QueuePanel Queue;
 
         // Botões da barra de comandos (ações em Commands).
@@ -20,22 +22,29 @@ namespace PathGrid.UI
         readonly Divider _divider;
         readonly StatusLine _status;
         readonly ToolTip _tips = new ToolTip();
-        Pane _active;
+        Sidebar _side;
+        readonly PaneHost _left, _right;
+        PaneHost _activeHost;
         double _ratio = 0.5;      // largura do painel esquerdo / largura útil dos dois
         int _dragOffset = -1;     // >= 0 enquanto a divisória é arrastada
 
-        public Pane Active { get { return _active; } }
-        public Pane Other { get { return _active == LeftPane ? RightPane : LeftPane; } }
+        public Pane Active { get { return _activeHost.Current; } }
+        public Pane Other { get { return _activeHost == _left ? _right.Current : _left.Current; } }
 
         // Para onde cada painel vai ao abrir e se mostra ocultos. Lidos das configurações antes da janela aparecer
         // (Settings.Get pode esperar a gravação em disco); o condutor de teste troca antes de abrir.
         public string StartLeft, StartRight;
         public bool StartShowHidden;
+        // As abas salvas de cada lado e qual estava na frente (null ou vazio: uma aba só, em StartLeft/StartRight).
+        // A pasta da aba da frente é sempre StartLeft/StartRight.
+        public List<TabInfo> StartLeftTabs, StartRightTabs;
+        public int StartLeftTab, StartRightTab;
         bool _showHidden;
 
         public MainForm()
         {
             Starter.Init();   // as threads dos lançadores nascem aqui, não no primeiro pedido
+            Starter.Serial.Run(delegate { PathGrid.Shell.Icons.Warm(); });   // a thread dos ícones, antes da primeira pintura
             UiTrace.BindToThisThread();   // as etapas medidas são só as da thread da interface
             Text = "PathGrid";
             Font = Theme.F(9.5f);
@@ -46,14 +55,20 @@ namespace PathGrid.UI
             if (Theme.AppIcon != null) Icon = Theme.AppIcon;
 
             _body = new Body(this);
-            LeftPane = new Pane();
-            RightPane = new Pane();
+            _left = new PaneHost(WirePane);
+            _right = new PaneHost(WirePane);
+            _left.Sibling = _right;
+            _right.Sibling = _left;
             _divider = new Divider();
             Queue = new QueuePanel();
-            _body.Controls.Add(LeftPane);
+            _body.Controls.Add(_left);
             _body.Controls.Add(_divider);
-            _body.Controls.Add(RightPane);
+            _body.Controls.Add(_right);
             _body.Controls.Add(Queue);
+            _side = new Sidebar();
+            _side.Picked += delegate(string path) { Active.Navigate(path); Active.List.Focus(); };
+            Commands.FavoritesChanged += delegate { _side.Reload(); };
+            _body.Controls.Add(_side);
             _body.Layout += delegate { LayoutBody(); };
             Queue.Visible = false;
             Queue.DesiredHeightChanged += delegate { LayoutBody(); };
@@ -61,12 +76,18 @@ namespace PathGrid.UI
             Queue.DetailsRequested += delegate(Job j) { Dialogs.JobDetails(this, j, CopyQueue.Instance); };
 
             _commands = new Bar(true) { Dock = DockStyle.Top, Height = Theme.S(44) };
-            CopyButton = CommandButton("Copiar → F5", G.Copy);
-            MoveButton = CommandButton("Mover → F6", G.Move);
-            RenameButton = CommandButton("Renomear F2", G.Rename);
-            NewFolderButton = CommandButton("Nova pasta F7", G.NewFolder);
-            DeleteButton = CommandButton("Excluir", G.Delete);
-            FavoritesButton = CommandButton("Favoritos", G.Star);
+            CopyButton = CommandButton("Copiar para o outro painel (F5)", G.Copy);
+            MoveButton = CommandButton("Mover para o outro painel (F6)", G.Move);
+            RenameButton = CommandButton("Renomear (F2)", G.Rename);
+            NewFolderButton = CommandButton("Nova pasta (F7)", G.NewFolder);
+            DeleteButton = CommandButton("Excluir (Delete)", G.Delete);
+            FavoritesButton = CommandButton("Favoritos (Ctrl+D adiciona a pasta atual)", G.Star);
+            SortButton = CommandButton("Classificar", G.Sort);
+            ViewButton = CommandButton("Visualizar", G.View);
+            MoreButton = CommandButton("Mais comandos", G.More);
+            SortButton.Click += delegate { OpenSortMenu(); };
+            ViewButton.Click += delegate { OpenViewMenu(); };
+            MoreButton.Click += delegate { OpenMoreMenu(); };
             ThemeButton = new PButton("", BtnKind.Ghost, null);
             ThemeButton.Size = new Size(Theme.S(36), Theme.S(32));
             ThemeButton.Click += delegate { Theme.Toggle(); };
@@ -80,14 +101,21 @@ namespace PathGrid.UI
             Controls.Add(_commands);
             Controls.Add(_status);
 
-            _active = LeftPane;
-            LeftPane.Highlighted = true;
-            LeftPane.Activated += delegate { SetActive(LeftPane); };
-            RightPane.Activated += delegate { SetActive(RightPane); };
-            LeftPane.MouseDown += delegate { SetActive(LeftPane); };
-            RightPane.MouseDown += delegate { SetActive(RightPane); };
+            _activeHost = _left;
+            _left.Highlighted = true;
+            foreach (PaneHost host in new[] { _left, _right })
+            {
+                PaneHost h = host;
+                h.TabsChanged += SaveTabs;
+                h.PaneClosing += delegate(Pane p) { Commands.PaneClosing(this, p); };
+                h.MenuRequested += delegate(int index, Point at) { OpenTabMenu(h, index, at); };
+            }
             StartLeft = Settings.Get("left", "");
             StartRight = Settings.Get("right", "");
+            StartLeftTabs = TabRules.DecodeAll(Settings.GetList("leftTabs"), Tuning.TabsMax);
+            StartRightTabs = TabRules.DecodeAll(Settings.GetList("rightTabs"), Tuning.TabsMax);
+            StartLeftTab = TabRules.ParseActive(Settings.Get("leftTab", ""), StartLeftTabs.Count);
+            StartRightTab = TabRules.ParseActive(Settings.Get("rightTab", ""), StartRightTabs.Count);
             StartShowHidden = Settings.Get("showHidden", "") == "1";
             Commands.Attach(this);
             CopyButton.Click += delegate { Command(delegate { Commands.CopyToOther(this, false); }); };
@@ -104,7 +132,7 @@ namespace PathGrid.UI
             _divider.DoubleClick += delegate { _ratio = 0.5; LayoutBody(); SaveSplitter(); };
 
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            MinimumSize = new Size(Math.Min(Theme.S(900), wa.Width), Math.Min(Theme.S(560), wa.Height));
+            MinimumSize = new Size(Math.Min(Theme.S(1040), wa.Width), Math.Min(Theme.S(560), wa.Height));
             RestorePlacement();
 
             Theme.Changed += OnThemeChanged;
@@ -114,7 +142,7 @@ namespace PathGrid.UI
         // Botão da barra: o foco volta para a lista do painel ativo antes, para a edição do nome e as teclas seguirem nela.
         void Command(Action a)
         {
-            _active.List.Focus();
+            Active.List.Focus();
             a();
         }
 
@@ -140,6 +168,9 @@ namespace PathGrid.UI
                 case Keys.Control | Keys.V: Commands.Paste(this); return true;
                 case Keys.Alt | Keys.Enter: Commands.Properties(this); return true;
                 case Keys.Control | Keys.D: Commands.AddFavorite(this); return true;
+                case Keys.Shift | Keys.F2: Commands.CompareFolders(this); return true;
+                case Keys.Control | Keys.Shift | Keys.F2: Commands.SelectDifferent(this); return true;
+                case Keys.Escape: return Commands.CancelCompare(this);   // só com uma comparação rodando
             }
             return false;
         }
@@ -165,7 +196,7 @@ namespace PathGrid.UI
                 var it = MenuItem(menu, labels[i], true, delegate
                 {
                     if (_favRightClick) return;
-                    Command(delegate { _active.Navigate(path); });
+                    Command(delegate { Active.Navigate(path); });
                 });
                 it.ToolTipText = path;
                 // o Windows Forms entrega o clique do botão direito antes do MouseUp: a marca vem do MouseDown
@@ -200,7 +231,7 @@ namespace PathGrid.UI
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.F(9.5f) };
             menu.Closed += delegate
             {
-                if (!_active.List.Focused) _active.List.Focus();
+                if (!Active.List.Focused) Active.List.Focus();
                 // o clique no item chega depois de o menu fechar: descarta depois
                 try { BeginInvoke((Action)menu.Dispose); }
                 catch (InvalidOperationException) { menu.Dispose(); }
@@ -216,21 +247,159 @@ namespace PathGrid.UI
             return it;
         }
 
-        PButton CommandButton(string text, string glyph)
+        internal PButton SortButton, ViewButton, MoreButton;
+
+        static string Dot(bool on, string text) { return (on ? "●  " : "    ") + text; }
+
+        ContextMenuStrip ShowUnder(ContextMenuStrip menu, PButton b)
         {
-            var b = new PButton(text, BtnKind.Secondary, glyph);
-            b.Height = Theme.S(32);
+            menu.Show(b, new Point(0, b.Height + Theme.S(2)));
+            return menu;
+        }
+
+        // Classificar: a ordem do painel ativo. O ponto marca a que vale agora.
+        internal ContextMenuStrip OpenSortMenu()
+        {
+            var menu = NewMenu();
+            FileList list = Active.List;
+            bool can = Active.CurrentPath.Length > 0;   // "Este Computador" tem ordem fixa
+            PathGrid.Core.SortKey key = list.CurrentKey;
+            bool asc = list.CurrentAscending;
+            // nos resultados de busca a quarta coluna é a pasta do item
+            var names = new[] { "Nome", "Tamanho", "Data de modificação", Active.InSearch ? SearchRules.TextColumnFolder : "Tipo" };
+            var keys = new[] { PathGrid.Core.SortKey.Name, PathGrid.Core.SortKey.Size, PathGrid.Core.SortKey.Modified, PathGrid.Core.SortKey.Type };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                PathGrid.Core.SortKey k = keys[i];
+                MenuItem(menu, Dot(can && k == key, names[i]), can, delegate { Command(delegate { list.SortBy(k, asc); }); });
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, Dot(can && asc, "Ordem crescente"), can, delegate { Command(delegate { list.SortBy(key, true); }); });
+            MenuItem(menu, Dot(can && !asc, "Ordem decrescente"), can, delegate { Command(delegate { list.SortBy(key, false); }); });
+            return ShowUnder(menu, SortButton);
+        }
+
+        // Visualizar: o modo de exibição da aba que está na frente no painel ativo (o ponto marca o que vale), os itens
+        // ocultos e as abas.
+        internal ContextMenuStrip OpenViewMenu()
+        {
+            var menu = NewMenu();
+            ViewMode mode = Active.List.Mode;
+            MenuItem(menu, Dot(mode == ViewMode.Large, ViewRules.TextMenuLarge), true, delegate { Command(delegate { SetView(ViewMode.Large); }); });
+            MenuItem(menu, Dot(mode == ViewMode.Medium, ViewRules.TextMenuMedium), true, delegate { Command(delegate { SetView(ViewMode.Medium); }); });
+            MenuItem(menu, Dot(mode == ViewMode.Details, ViewRules.TextMenuDetails), true, delegate { Command(delegate { SetView(ViewMode.Details); }); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, Dot(_showHidden, "Itens ocultos (Ctrl+H)"), true, delegate { Command(ToggleHidden); });
+            MenuItem(menu, Dot(false, "Atualizar (Ctrl+R)"), true, delegate { Command(delegate { Active.Reload(); }); });
+            // as abas do painel ativo (a faixa só aparece com duas ou mais: a primeira nasce daqui ou do Ctrl+T)
+            PaneHost host = _activeHost;
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, Dot(false, TabRules.TextMenuNew), true, delegate { host.NewTab(); });
+            MenuItem(menu, Dot(false, TabRules.TextMenuDuplicate), true, delegate { host.Duplicate(host.ActiveIndex); });
+            MenuItem(menu, Dot(false, TabRules.TextMenuClose), host.Count > 1, delegate { host.CloseTab(host.ActiveIndex); });
+            MenuItem(menu, Dot(false, TabRules.TextMenuReopen), host.ClosedCount > 0, delegate { host.Reopen(); });
+            return ShowUnder(menu, ViewButton);
+        }
+
+        internal ContextMenuStrip OpenMoreMenu()
+        {
+            var menu = NewMenu();
+            bool folder = Active.CurrentPath.Length > 0;
+            int selected = Active.Selection.Count;
+            MenuItem(menu, "Desfazer (Ctrl+Z)", true, delegate { Command(delegate { Commands.Undo(this); }); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, "Adicionar aos favoritos (Ctrl+D)", folder, delegate { Command(delegate { Commands.AddFavorite(this); }); });
+            MenuItem(menu, "Copiar caminho", folder || selected > 0, delegate { Command(CopyPath); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, SearchRules.TextMenuSearch, folder, delegate { Commands.Search(this); });
+            if (Active.InSearch)
+            {
+                MenuItem(menu, SearchRules.TextMenuShowInFolder, selected > 0, delegate { Command(delegate { Commands.ShowInFolder(this); }); });
+                MenuItem(menu, SearchRules.TextMenuClose, true, delegate { Command(delegate { Active.CloseSearch(); }); });
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, "Selecionar tudo (Ctrl+A)", true, delegate { Command(delegate { Active.List.SelectAll(); }); });
+            MenuItem(menu, "Limpar seleção", selected > 0, delegate { Command(delegate { Active.List.ClearSelection(); }); });
+            MenuItem(menu, "Inverter seleção", true, delegate { Command(delegate { Active.List.InvertSelection(); }); });
+            menu.Items.Add(new ToolStripSeparator());
+            if (Active.InSearch) folder = false;   // compactar e extrair precisam de uma pasta só
+            MenuItem(menu, ZipRules.TextMenuCompress, folder && selected > 0, delegate { Command(delegate { Commands.Compress(this); }); });
+            // extrair só aparece quando a seleção é de arquivos .zip
+            IList<Item> picked = Active.Selection;
+            if (folder && ZipRules.IsZipSelection(picked))
+            {
+                string into = picked.Count == 1 ? " \"" + ZipRules.FolderName(picked[0].Name ?? PathUtil.Name(picked[0].Path)) + "\"" : "";
+                MenuItem(menu, ZipRules.TextMenuExtractHere, true, delegate { Command(delegate { Commands.Extract(this, false); }); });
+                MenuItem(menu, ZipRules.TextMenuExtractToFolder + into, true, delegate { Command(delegate { Commands.Extract(this, true); }); });
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            // comparar a pasta do painel esquerdo com a do direito; as duas opções valem para a próxima e refazem a que está na tela
+            bool comparing = Commands.CompareActive || Commands.CompareRunning;
+            bool both = LeftPane.CurrentPath.Length > 0 && RightPane.CurrentPath.Length > 0 && !LeftPane.InSearch && !RightPane.InSearch;
+            MenuItem(menu, comparing ? FolderCompare.TextMenuRecompare : FolderCompare.TextMenuCompare, both, delegate { Command(delegate { Commands.CompareFolders(this); }); });
+            MenuItem(menu, Dot(Commands.CompareContent, FolderCompare.TextMenuContent), true, delegate { Command(delegate { Commands.ToggleCompareContent(this); }); });
+            MenuItem(menu, Dot(Commands.CompareHourShift, FolderCompare.TextMenuHourShift), true, delegate { Command(delegate { Commands.ToggleCompareHourShift(this); }); });
+            MenuItem(menu, FolderCompare.TextMenuSelect, Commands.CompareActive, delegate { Command(delegate { Commands.SelectDifferent(this); }); });
+            MenuItem(menu, FolderCompare.TextMenuEnd, comparing, delegate { Command(delegate { Commands.EndCompare(this, FolderCompare.TextEnded); }); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, "Propriedades (Alt+Enter)", selected > 0, delegate { Command(delegate { Commands.Properties(this); }); });
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, "Opções...", true, delegate { OpenOptions(); });
+            return ShowUnder(menu, MoreButton);
+        }
+
+        // As opções valem para a instalação deste usuário: o registro e a pasta de instalação de verdade.
+        void OpenOptions()
+        {
+            Dialogs.Options(this, DefaultPlace.Default(), InstallPlace.Default(), Application.ExecutablePath);
+            if (!Active.List.Focused) Active.List.Focus();
+        }
+
+        // O caminho de cada item selecionado, um por linha; sem seleção, o da pasta aberta.
+        void CopyPath()
+        {
+            var lines = new List<string>();
+            foreach (Item it in Active.Selection) lines.Add(it.Path);
+            if (lines.Count == 0 && Active.CurrentPath.Length > 0) lines.Add(Active.CurrentPath);
+            if (lines.Count == 0) return;
+            try
+            {
+                Clipboard.SetText(string.Join("\r\n", lines));
+                Status(lines.Count == 1 ? "Caminho copiado" : lines.Count + " caminhos copiados");
+            }
+            catch (Exception ex) { Status("Não foi possível copiar o caminho: " + ex.Message); }
+        }
+
+        void ToggleHidden()
+        {
+            _showHidden = !_showHidden;
+            foreach (Pane p in AllPanes()) p.ShowHidden = _showHidden;
+            SettingsWriter.Set("showHidden", _showHidden ? "1" : "0");
+            Status(_showHidden ? "Mostrando itens ocultos e de sistema" : "Itens ocultos e de sistema escondidos");
+            Commands.CompareHiddenChanged(this);   // a comparação segue o filtro de ocultos: é refeita
+        }
+
+        // Só o ícone, como numa barra de ferramentas; o nome e o atalho ficam na dica.
+        PButton CommandButton(string tip, string glyph)
+        {
+            var b = new PButton("", BtnKind.Ghost, glyph);
+            b.Size = new Size(Theme.S(38), Theme.S(32));
+            _tips.SetToolTip(b, tip);
             _commands.Controls.Add(b);
             return b;
         }
 
+        // O lado de p passa a ser o ativo (p pode ser uma aba que não está na frente: a aba da frente não muda).
         public void SetActive(Pane p)
         {
-            if (p != LeftPane && p != RightPane) throw new ArgumentException("O painel não é desta janela.", "p");
-            if (p == _active) return;
-            _active = p;
-            LeftPane.Highlighted = p == LeftPane;
-            RightPane.Highlighted = p == RightPane;
+            PaneHost host = _left.Owns(p) ? _left : _right.Owns(p) ? _right : null;
+            // o painel de uma aba que acabou de fechar (um aviso dele ainda a caminho): nada a ativar
+            if (host == null && p != null && (p.IsDisposed || p.Parent == null)) return;
+            if (host == null) throw new ArgumentException("O painel não é desta janela.", "p");
+            if (host == _activeHost) return;
+            _activeHost = host;
+            _left.Highlighted = host == _left;
+            _right.Highlighted = host == _right;
             _body.Invalidate();
         }
 
@@ -238,28 +407,159 @@ namespace PathGrid.UI
         {
             base.OnLoad(e);
             _showHidden = StartShowHidden;
-            LeftPane.ShowHidden = RightPane.ShowHidden = _showHidden;
-            LeftPane.Navigate(StartLeft ?? "");
-            RightPane.Navigate(StartRight ?? "");
+            foreach (Pane p in AllPanes()) p.ShowHidden = _showHidden;
+            _loadingTabs = true;
+            try
+            {
+                _left.Start(StartTabs(StartLeftTabs, ref StartLeftTab, StartLeft), StartLeftTab);
+                _right.Start(StartTabs(StartRightTabs, ref StartRightTab, StartRight), StartRightTab);
+            }
+            finally { _loadingTabs = false; }
+        }
+
+        // ------------------------------------------------------------ abas
+
+        bool _loadingTabs;   // as abas salvas estão entrando: nada a gravar
+
+        // As abas com que um lado abre: as salvas, com a da frente na pasta pedida (a salva, a da linha de comando ou a do
+        // condutor de teste); sem abas salvas, uma só.
+        static List<TabInfo> StartTabs(List<TabInfo> saved, ref int active, string path)
+        {
+            var tabs = new List<TabInfo>();
+            if (saved != null) tabs.AddRange(saved);
+            if (tabs.Count == 0) { tabs.Add(new TabInfo()); active = 0; }
+            if (active < 0 || active >= tabs.Count) active = 0;
+            path = path ?? "";
+            if (!NavHistory.Same(tabs[active].Path, path))
+            {
+                TabInfo t = tabs[active].Clone();
+                t.Path = path;
+                t.Focus = null;
+                tabs[active] = t;
+            }
+            return tabs;
+        }
+
+        // Cada painel criado (um por aba que já veio para a frente): os avisos dele chegam aqui e aos comandos.
+        void WirePane(Pane p)
+        {
+            p.Activated += delegate { SetActive(p); };
+            p.MouseDown += delegate { SetActive(p); };
+            p.ShowHidden = _showHidden;
+            Commands.WirePane(this, p);
+            // as unidades em que os painéis seguram alguma coisa mudam com a pasta e com o fim da listagem
+            p.FolderChanged += delegate { if (_eject != null) _eject.Sync(); };
+            p.Loaded += delegate { if (_eject != null) _eject.Sync(); };
+#if DEV
+            p.Loaded += delegate { Action<Pane> h = PaneLoaded; if (h != null) h(p); };
+#endif
+        }
+
+#if DEV
+        // Para o condutor de teste: qualquer painel terminou de listar.
+        internal event Action<Pane> PaneLoaded;
+        internal PaneHost LeftTabs { get { return _left; } }
+        internal PaneHost RightTabs { get { return _right; } }
+#endif
+
+        // Todos os painéis que existem, dos dois lados (as abas que já vieram para a frente).
+        internal List<Pane> AllPanes()
+        {
+            List<Pane> all = _left.Panes;
+            all.AddRange(_right.Panes);
+            return all;
+        }
+
+        // As abas dos dois lados vão para as configurações (fora da thread da interface), a cada mudança e ao fechar.
+        void SaveTabs()
+        {
+            if (_eject != null) _eject.Sync();   // outra aba veio para a frente: a unidade dela passa a contar
+            if (_loadingTabs) return;
+            SettingsWriter.SetList("leftTabs", TabRules.EncodeAll(_left.SaveState()));
+            SettingsWriter.Set("leftTab", _left.ActiveIndex.ToString(CultureInfo.InvariantCulture));
+            SettingsWriter.SetList("rightTabs", TabRules.EncodeAll(_right.SaveState()));
+            SettingsWriter.Set("rightTab", _right.ActiveIndex.ToString(CultureInfo.InvariantCulture));
+        }
+
+        // O modo de exibição da aba que está na frente no painel ativo; fica gravado com a aba.
+        internal void SetView(ViewMode mode)
+        {
+            Pane p = Active;
+            if (p == null || p.List.Mode == mode) return;
+            p.List.Mode = mode;
+            SaveTabs();
+        }
+
+        // As teclas das abas valem para o lado ativo, com o foco em qualquer lugar da janela.
+        bool TabKey(Keys keyData)
+        {
+            PaneHost host = _activeHost;
+            switch (keyData)
+            {
+                case Keys.Control | Keys.T: host.NewTab(); return true;
+                case Keys.Control | Keys.W: host.CloseTab(host.ActiveIndex); return true;
+                case Keys.Control | Keys.Tab: host.Step(1); return true;
+                case Keys.Control | Keys.Shift | Keys.Tab: host.Step(-1); return true;
+                case Keys.Control | Keys.Shift | Keys.T: host.Reopen(); return true;
+            }
+            return false;
+        }
+
+        // O menu de uma aba (botão direito na faixa). index -1: o espaço vazio da faixa, só com o que não é de uma aba.
+        internal ContextMenuStrip OpenTabMenu(PaneHost host, int index, Point screen)
+        {
+            if (host.Current != null) SetActive(host.Current);
+            var menu = NewMenu();
+            MenuItem(menu, TabRules.TextMenuNew, true, delegate { host.NewTab(); });
+            if (index >= 0)
+            {
+                MenuItem(menu, TabRules.TextMenuDuplicate, true, delegate { host.Duplicate(index); });
+                menu.Items.Add(new ToolStripSeparator());
+                MenuItem(menu, TabRules.TextMenuClose, host.Count > 1, delegate { host.CloseTab(index); });
+                MenuItem(menu, TabRules.TextMenuCloseOthers, host.Count > 1, delegate { host.CloseOthers(index); });
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            MenuItem(menu, TabRules.TextMenuReopen, host.ClosedCount > 0, delegate { host.Reopen(); });
+            menu.Show(screen);
+            return menu;
         }
 
         // Outro processo do programa pediu (instância única): traz a janela para a frente e, se veio uma pasta, o painel
         // ativo navega para ela. Na thread da interface.
         public void OpenFromOutside(string path)
         {
+            LeaveBackground();   // em segundo plano: a janela oculta volta, em vez de abrir outra
             if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE */);
             Activate();
             SetForegroundWindow(Handle);
-            if (!string.IsNullOrEmpty(path)) _active.Navigate(path);
+            if (!string.IsNullOrEmpty(path)) Active.Navigate(path);
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
 
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (_side != null) _side.Reload();   // um pen drive pode ter chegado enquanto a janela estava atrás
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            _active.List.Focus();
+            _eject = new EjectGuard(this);
+            _eject.Sync();
+            _side.Reload();
+            Active.List.Focus();
+            // um pouco depois de a janela aparecer, fora da thread da interface: o primeiro botão direito não espera o
+            // Windows carregar as extensões do menu. A pasta do Windows serve de item: sempre existe e é local.
+            var warm = new Timer { Interval = Tuning.MenuWarmDelayMs };
+            warm.Tick += delegate
+            {
+                warm.Dispose();
+                if (!IsDisposed) Commands.WarmShellMenu(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            };
+            warm.Start();
 #if DEV
             Application.AddMessageFilter(new LastMessageFilter());
             _stalls = new StallWatch(this);
@@ -298,6 +598,7 @@ namespace PathGrid.UI
                 var clock = new System.Diagnostics.Stopwatch();
                 Action answer = delegate { answered.Set(); };
                 var seen = new Dictionary<string, int>();   // etapa em curso a cada amostra, enquanto a sonda espera
+                bool first = true;
                 while (!_stop)
                 {
                     answered.Reset();
@@ -326,6 +627,9 @@ namespace PathGrid.UI
                     }
                     if (_stop) return;
                     long ms = clock.ElapsedMilliseconds;
+                    // a primeira sonda sai quando a janela aparece: o tempo dela é a espera da abertura, registrada sempre
+                    if (first) UiTrace.Write("ui-abertura", ms + " ms até a interface responder depois de a janela aparecer");
+                    first = false;
                     if (ms > Tuning.StallLimitMs) Report(ms, from, seen, GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2);
                     if (stack != null) UiTrace.Write("ui-stall", "pilha nativa da interface depois de 1 s: " + stack);
                     System.Threading.Thread.Sleep(Tuning.StallProbeMs);
@@ -554,6 +858,7 @@ namespace PathGrid.UI
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (FileKey(keyData)) return true;
+            if (TabKey(keyData)) return true;
             switch (keyData)
             {
                 case Keys.Tab:
@@ -561,11 +866,12 @@ namespace PathGrid.UI
                     Other.List.Focus();
                     return true;
                 case Keys.Control | Keys.H:
-                    _showHidden = !_showHidden;
-                    LeftPane.ShowHidden = RightPane.ShowHidden = _showHidden;
-                    SettingsWriter.Set("showHidden", _showHidden ? "1" : "0");
-                    Status(_showHidden ? "Mostrando itens ocultos e de sistema" : "Itens ocultos e de sistema escondidos");
+                    ToggleHidden();
                     return true;
+                // os modos de exibição, com as teclas do Explorer do Windows
+                case Keys.Control | Keys.Shift | Keys.D2: SetView(ViewMode.Large); return true;
+                case Keys.Control | Keys.Shift | Keys.D3: SetView(ViewMode.Medium); return true;
+                case Keys.Control | Keys.Shift | Keys.D6: SetView(ViewMode.Details); return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
         }
@@ -593,8 +899,9 @@ namespace PathGrid.UI
             int pad = Theme.S(8), gap = Theme.S(6), h = Theme.S(32);
             int y = (_commands.Height - h) / 2;
             int x = pad;
-            foreach (PButton b in new[] { CopyButton, MoveButton, RenameButton, NewFolderButton, DeleteButton })
+            foreach (PButton b in new[] { CopyButton, MoveButton, RenameButton, NewFolderButton, DeleteButton, null, SortButton, ViewButton, MoreButton })
             {
+                if (b == null) { x += Theme.S(14); continue; }   // um respiro separa os comandos dos menus
                 b.Bounds = new Rectangle(x, y, b.PreferredWidth, h);
                 x += b.Width + gap;
             }
@@ -606,7 +913,9 @@ namespace PathGrid.UI
         Rectangle Inner()
         {
             int pad = Theme.S(8);
-            return new Rectangle(pad, pad, _body.ClientSize.Width - 2 * pad, _body.ClientSize.Height - 2 * pad);
+            // a barra lateral fica à esquerda, fora da área dos painéis e da fila; some em janela estreita demais
+            int side = _side != null && _side.Visible ? _side.Width + pad : 0;
+            return new Rectangle(pad + side, pad, _body.ClientSize.Width - 2 * pad - side, _body.ClientSize.Height - 2 * pad);
         }
 
         // Largura do painel esquerdo para a proporção atual, com cada painel de pelo menos S(280).
@@ -620,6 +929,7 @@ namespace PathGrid.UI
 
         void LayoutBody()
         {
+            if (_side != null) _side.Bounds = new Rectangle(0, Theme.S(8), _side.Width, Math.Max(0, _body.ClientSize.Height - 2 * Theme.S(8)));
             Rectangle inner = Inner();
             if (inner.Width <= 0 || inner.Height <= 0) return;
             int gap = Theme.S(8);
@@ -630,10 +940,10 @@ namespace PathGrid.UI
             int h = Math.Max(0, inner.Height - (qh > 0 ? qh + gap : 0));
             int avail = Math.Max(0, inner.Width - gap);
             int lw = LeftWidth(avail, _ratio);
-            LeftPane.Bounds = new Rectangle(inner.X, inner.Y, lw, h);
+            _left.Bounds = new Rectangle(inner.X, inner.Y, lw, h);
             // 1 px de folga de cada lado para não cobrir a moldura dos painéis
             _divider.Bounds = new Rectangle(inner.X + lw + 1, inner.Y, gap - 2, h);
-            RightPane.Bounds = new Rectangle(inner.X + lw + gap, inner.Y, avail - lw, h);
+            _right.Bounds = new Rectangle(inner.X + lw + gap, inner.Y, avail - lw, h);
             _body.Invalidate();
         }
 
@@ -750,7 +1060,20 @@ namespace PathGrid.UI
                 string ask = CloseRules.AskText(s);
                 if (ask == null) return;
                 e.Cancel = true;
-                if (!Dialogs.Confirm(this, CloseRules.Title, ask, CloseRules.AskOk(s), CloseRules.AskCancel(s))) return;
+                if (BackgroundRules.CanOffer(s))
+                {
+                    // com cópias rodando há uma terceira saída: a janela some e elas continuam
+                    DialogResult choice = Dialogs.Confirm3(this, CloseRules.Title, BackgroundRules.AskText(s), CloseRules.AskOk(s), BackgroundRules.TextButton, CloseRules.AskCancel(s));
+                    if (choice == DialogResult.Retry)
+                    {
+                        if (EnterBackground()) return;
+                        // não deu para ir: a janela fica, e o fechamento segue pela pergunta de sempre
+                        Status(TextNoBackground);
+                        if (!Dialogs.Confirm(this, CloseRules.Title, ask, CloseRules.AskOk(s), CloseRules.AskCancel(s))) return;
+                    }
+                    else if (choice != DialogResult.OK) return;
+                }
+                else if (!Dialogs.Confirm(this, CloseRules.Title, ask, CloseRules.AskOk(s), CloseRules.AskCancel(s))) return;
                 CloseState now = Commands.CloseInventory();
                 if (!now.Busy)
                 {
@@ -774,6 +1097,145 @@ namespace PathGrid.UI
                 _closeConfirmed = true;
                 BeginInvoke((Action)Close);
             }
+        }
+
+        // ---- segundo plano ----
+        // A janela some e as cópias continuam. Um ícone na área de notificação mostra o andamento; um clique nele (ou uma
+        // segunda abertura do programa) traz a janela de volta. Quando tudo termina limpo com a janela ainda oculta, um
+        // balão avisa e o programa sai; com conflitos ou erros a decidir, o balão avisa e o programa espera o dono.
+
+        NotifyIcon _tray;
+        Timer _trayTimer, _trayLeave;   // _trayLeave: do balão de "tudo terminou" até sair
+        bool _trayPausedSaid, _trayEnded;
+        string _trayLast;   // o último balão (para o condutor de teste)
+
+        internal bool InBackground { get { return _tray != null; } }
+        internal string TrayTip { get { return _tray != null ? _tray.Text : null; } }
+        internal string TrayBalloon { get { return _trayLast; } }
+
+        // false: o ícone ou o relógio não puderam ser criados; nada ficou pela metade e a janela continua visível.
+        bool EnterBackground()
+        {
+            if (_tray != null) return true;
+            NotifyIcon tray = null;
+            Timer timer = null;
+            try
+            {
+                tray = new NotifyIcon { Icon = Theme.AppIcon ?? SystemIcons.Application, Text = BackgroundRules.TextIdle };
+                tray.MouseClick += delegate(object o, MouseEventArgs a) { if (a.Button == MouseButtons.Left) LeaveBackground(); };
+                tray.BalloonTipClicked += delegate { LeaveBackground(); };
+                timer = new Timer { Interval = Tuning.BackgroundTickMs };
+                timer.Tick += delegate { BackgroundTick(); };
+                tray.Visible = true;
+                timer.Start();
+            }
+            catch (Exception ex)
+            {
+                // sem ícone a janela não pode sumir: não haveria como trazê-la de volta
+                LogLater(ex);
+                if (timer != null) timer.Dispose();
+                if (tray != null)
+                    try { tray.Visible = false; tray.Dispose(); }
+                    catch (Exception again) { LogLater(again); }
+                return false;
+            }
+            _trayPausedSaid = _trayEnded = false;
+            _trayLast = null;
+            _tray = tray;
+            _trayTimer = timer;
+            Hide();
+            Theme.WarmSystemFonts(this);   // ninguém está olhando: a tabela de fontes do GDI+ pode carregar agora
+            BackgroundTick();
+            Balloon(BackgroundRules.TextHidden);
+            return true;
+        }
+
+        internal const string TextNoBackground = "Não foi possível ir para o segundo plano (o detalhe foi para o registro). As cópias continuam, com a janela aberta.";
+
+        void StopLeaveTimer()
+        {
+            if (_trayLeave == null) return;
+            _trayLeave.Stop();
+            _trayLeave.Dispose();
+            _trayLeave = null;
+        }
+
+        // A janela volta, com tudo como estava; as cópias nem percebem.
+        internal void LeaveBackground()
+        {
+            if (_tray == null) return;
+            StopLeaveTimer();
+            _trayTimer.Stop();
+            _trayTimer.Dispose();
+            _trayTimer = null;
+            _tray.Visible = false;
+            _tray.Dispose();
+            _tray = null;
+            Show();
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9 /* SW_RESTORE */);
+            Activate();
+            SetForegroundWindow(Handle);
+        }
+
+        void Balloon(string text)
+        {
+            if (_tray == null || text == null) return;
+            _trayLast = text;
+            _tray.ShowBalloonTip(Tuning.BackgroundBalloonMs, BackgroundRules.BalloonTitle, text, ToolTipIcon.Info);
+        }
+
+        void BackgroundTick()
+        {
+            if (_tray == null || _trayEnded || IsDisposed) return;
+            try
+            {
+                var jobs = new List<JobProgress>();
+                foreach (Job j in CopyQueue.Instance.Jobs) jobs.Add(j.Snapshot());
+                string tip = BackgroundRules.Tip(jobs);
+                if (_tray.Text != tip) _tray.Text = tip;
+                if (!BackgroundRules.AnyPaused(jobs)) _trayPausedSaid = false;
+                else if (!_trayPausedSaid)
+                {
+                    _trayPausedSaid = true;
+                    Balloon(BackgroundRules.TextPaused);
+                }
+                BackgroundEnd end = BackgroundRules.Next(Commands.CloseInventory(), true);
+                if (end == BackgroundEnd.StillWorking) return;
+                _trayEnded = true;
+                _trayTimer.Stop();
+                _tray.Text = BackgroundRules.TextIdle;
+                Balloon(BackgroundRules.Balloon(end));
+                if (end != BackgroundEnd.Exit) return;   // pendências: o ícone fica, e o clique abre a janela
+                // o balão fica um pouco na tela; se o dono abrir a janela nesse meio tempo, o programa não sai
+                StopLeaveTimer();
+                _trayLeave = new Timer { Interval = Tuning.BackgroundExitMs };
+                _trayLeave.Tick += delegate
+                {
+                    try
+                    {
+                        StopLeaveTimer();
+                        if (_tray == null || IsDisposed) return;
+                        if (BackgroundRules.Next(Commands.CloseInventory(), true) != BackgroundEnd.Exit)
+                        {
+                            // algo recomeçou (um desfazer não tem como, mas a conta é refeita): volta a vigiar
+                            _trayEnded = false;
+                            _trayTimer.Start();
+                            return;
+                        }
+                        _closeConfirmed = true;
+                        Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        // sem conferir, não sai: a batida volta a vigiar e tenta de novo
+                        LogLater(ex);
+                        _trayEnded = false;
+                        if (_trayTimer != null) _trayTimer.Start();
+                    }
+                };
+                _trayLeave.Start();
+            }
+            catch (Exception ex) { LogLater(ex); }   // a próxima batida tenta de novo
         }
 
         const string TextLeftUnchecked = "saiu sem conferir o que estava em andamento (ver o erro acima)";
@@ -882,11 +1344,38 @@ namespace PathGrid.UI
         // cancelado e a janela fecha sozinha quando tudo parar (o Windows segue então). Nada espera na thread da interface.
         // Se o dono escolher encerrar assim mesmo na tela do Windows, o que ficar para trás é o mesmo de uma queda de energia.
 
-        const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+        const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016, WM_ACTIVATEAPP = 0x001C;
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string reason);
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
+
+        const int WM_DEVICECHANGE = 0x0219, DBT_DEVNODES_CHANGED = 0x0007;
+        EjectGuard _eject;   // criado quando a janela aparece
+#if DEV
+        internal EjectGuard EjectForTest { get { return _eject; } }
+#endif
+        Timer _deviceTimer;
+
+        // Um celular (ou pen drive) foi ligado ou tirado. O Windows avisa várias vezes seguidas: relê uma vez, um pouco
+        // depois do último aviso, a barra lateral e os painéis que mostram "Este Computador" ou a lista de aparelhos.
+        void DevicesChanged()
+        {
+            if (_deviceTimer == null)
+            {
+                _deviceTimer = new Timer { Interval = Tuning.DeviceChangeDelayMs };
+                _deviceTimer.Tick += delegate
+                {
+                    _deviceTimer.Stop();
+                    if (IsDisposed || _side == null) return;
+                    _side.Reload();
+                    foreach (Pane p in AllPanes())
+                        if (p != null && !p.IsLoading && (p.CurrentPath.Length == 0 || DevicePath.IsRoot(p.CurrentPath))) p.Reload();
+                };
+            }
+            _deviceTimer.Stop();
+            _deviceTimer.Start();
+        }
 
         protected override void WndProc(ref Message m)
         {
@@ -896,6 +1385,15 @@ namespace PathGrid.UI
                 return;
             }
             if (m.Msg == WM_ENDSESSION && !_closeConfirmed) SessionEnded(m.WParam != IntPtr.Zero);
+            // o programa saiu da frente: a tabela de fontes do GDI+ carrega agora, enquanto ninguém olha (ver Theme)
+            if (m.Msg == WM_ACTIVATEAPP && m.WParam == IntPtr.Zero) Theme.WarmSystemFonts(this);
+            if (m.Msg == WM_DEVICECHANGE && m.WParam == (IntPtr)DBT_DEVNODES_CHANGED)
+            {
+                DevicesChanged();
+                if (_eject != null) _eject.DevicesChanged();
+            }
+            // o Windows pergunta se pode remover uma unidade com pasta aberta aqui, e depois diz o que aconteceu
+            else if (m.Msg == WM_DEVICECHANGE && _eject != null && _eject.Message(ref m)) return;
             base.WndProc(ref m);
         }
 
@@ -982,6 +1480,8 @@ namespace PathGrid.UI
         static void CancelAll()
         {
             foreach (Job j in CopyQueue.Instance.Jobs) j.Cancel();
+            // a cópia elevada vigia um arquivo: o pedido de parar é gravado fora da thread da interface
+            Starter.Shared.Run(delegate { ElevatedRetry.CancelAll(); });
         }
 
         // O registro grava no disco: nunca na thread da interface.
@@ -1007,6 +1507,7 @@ namespace PathGrid.UI
                 max ? "1" : "0" }));
             SettingsWriter.Set("left", LeftPane.CurrentPath);
             SettingsWriter.Set("right", RightPane.CurrentPath);
+            SaveTabs();
             base.OnFormClosed(e);
         }
 
@@ -1055,6 +1556,15 @@ namespace PathGrid.UI
 #if DEV
                 if (_stalls != null) _stalls.Stop();
 #endif
+                StopLeaveTimer();
+                if (_eject != null) _eject.Dispose();
+                if (_trayTimer != null) _trayTimer.Dispose();
+                if (_tray != null)
+                {
+                    _tray.Visible = false;   // senão o ícone fica na área de notificação até o mouse passar por cima
+                    _tray.Dispose();
+                    _tray = null;
+                }
                 Theme.Changed -= OnThemeChanged;
                 Commands.Detach(this);
                 _tips.Dispose();
@@ -1102,8 +1612,8 @@ namespace PathGrid.UI
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
-                Frame(e.Graphics, _form.LeftPane, _form._active == _form.LeftPane);
-                Frame(e.Graphics, _form.RightPane, _form._active == _form.RightPane);
+                Frame(e.Graphics, _form._left, _form._activeHost == _form._left);
+                Frame(e.Graphics, _form._right, _form._activeHost == _form._right);
                 if (_form.Queue.Visible) Frame(e.Graphics, _form.Queue, false);
             }
 
@@ -1147,9 +1657,9 @@ namespace PathGrid.UI
                 set { _message = value ?? ""; Invalidate(); }
             }
 
-            public StatusLine() { BackColor = Theme.P.Side; }
+            public StatusLine() { BackColor = Theme.P.Status; }
 
-            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Side; Invalidate(); }
+            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Status; Invalidate(); }
 
             protected override void OnPaint(PaintEventArgs e)
             {

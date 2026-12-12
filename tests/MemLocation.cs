@@ -38,6 +38,7 @@ namespace PathGrid.Tests
         readonly Dictionary<string, bool> _offline = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, long> _capacity = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _failRead = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> _failList = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _corrupt = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _openTemps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> _failDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -85,6 +86,7 @@ namespace PathGrid.Tests
         }
         public void SetCapacity(string root, long bytes) { lock (_lock) _capacity[RootOf(root)] = bytes; }
         public void FailRead(string path) { lock (_lock) _failRead.Add(Norm(path)); }
+        public void FailList(string path) { lock (_lock) _failList.Add(Norm(path)); }               // List desta pasta lança (sem permissão)
         public void ClearFailRead(string path) { lock (_lock) _failRead.Remove(Norm(path)); }
         public void CorruptWrite(string path) { lock (_lock) _corrupt.Add(Norm(path)); }
         public void FailDelete(string path) { lock (_lock) _failDelete.Add(Norm(path)); }          // DeletePermanent deste caminho lança
@@ -152,6 +154,7 @@ namespace PathGrid.Tests
                 CheckOnline(d);
                 Node dn;
                 if (!_nodes.TryGetValue(d, out dn) || !dn.IsDir) throw new DirectoryNotFoundException(dir);
+                if (_failList.Contains(d)) throw new UnauthorizedAccessException(dir);
                 string prefix = d.EndsWith("\\") ? d : d + "\\";
                 all = _nodes.Values
                     .Where(n => n.Path.Length > prefix.Length && n.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)

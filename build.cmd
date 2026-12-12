@@ -7,14 +7,20 @@ rem   build.cmd bench  compila bin\PathGridBench.exe
 rem   build.cmd setup  compila bin\PathGrid.exe e o instalador bin\PathGridSetup.exe (com o programa dentro)
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
+rem um alvo digitado errado nao pode virar o build padrao sem aviso
+if "%~1"=="" goto :alvo_ok
+for %%A in (test dev bench setup) do if /i "%~1"=="%%A" goto :alvo_ok
+echo ERRO: alvo desconhecido "%~1". Alvos validos: test, dev, bench, setup ^(ou nenhum, para bin\PathGrid.exe^).
+exit /b 2
+:alvo_ok
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set CSC=%FW%\csc.exe
 if not exist bin mkdir bin
 
-set REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:"%FW%\System.Web.Extensions.dll" /r:Microsoft.CSharp.dll
+set REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:"%FW%\System.Web.Extensions.dll" /r:Microsoft.CSharp.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll
 set OPTS=/nologo /platform:x64 /optimize+ /debug- /unsafe /nowarn:1591,0649,0169,0414 /utf8output /codepage:65001
 rem sem WinForms nem Drawing: o compilador garante que o Core nao depende da interface
-set CORE_REFS=/r:System.dll /r:System.Core.dll /r:"%FW%\System.Web.Extensions.dll" /r:Microsoft.CSharp.dll
+set CORE_REFS=/r:System.dll /r:System.Core.dll /r:"%FW%\System.Web.Extensions.dll" /r:Microsoft.CSharp.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll
 
 if /i "%1"=="test" goto :test
 if /i "%1"=="dev" goto :dev

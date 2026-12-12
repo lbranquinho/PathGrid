@@ -104,7 +104,7 @@ namespace PathGrid.Core
         // \\srv\share (sem nada depois) é raiz.
         static bool IsUncRoot(string p)
         {
-            if (!p.StartsWith(@"\\") || p.StartsWith(LongPrefix)) return false;
+            if (!p.StartsWith(@"\\", StringComparison.Ordinal) || p.StartsWith(LongPrefix, StringComparison.Ordinal)) return false;
             string[] parts = p.TrimEnd('\\').Substring(2).Split('\\');
             return parts.Length <= 2;
         }
@@ -154,8 +154,8 @@ namespace PathGrid.Core
 
         public static string Long(string path)
         {
-            if (string.IsNullOrEmpty(path) || path.StartsWith(LongPrefix)) return path;
-            if (path.StartsWith(@"\\")) return LongPrefix + "UNC\\" + path.Substring(2);
+            if (string.IsNullOrEmpty(path) || path.StartsWith(LongPrefix, StringComparison.Ordinal)) return path;
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return LongPrefix + "UNC\\" + path.Substring(2);
             return LongPrefix + path;
         }
 

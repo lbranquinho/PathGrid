@@ -19,6 +19,7 @@ namespace PathGrid.UI
     {
         public event Action Activated;   // ganhou o foco
         public event Action Loaded;      // terminou de listar (na thread da interface, depois do último redesenho)
+        public event Action FolderChanged;   // começou a ir para outra pasta (não uma recarga da mesma)
 
 
         readonly AddressBar _address;
@@ -34,7 +35,7 @@ namespace PathGrid.UI
         bool _loading, _refreshing, _highlighted;
         long _free = -1;
         Dictionary<Item, RootEntry> _roots;      // null fora de "Este Computador"
-        readonly NavHistory _hist = new NavHistory(Tuning.HistoryMax);
+        NavHistory _hist = new NavHistory(Tuning.HistoryMax);   // trocado só por Open, antes da primeira carga
         string _pendingSelect;                   // o que a carga em andamento vai selecionar ao terminar
         Action _afterLoad;                       // ReloadSelect: roda quando a carga em andamento terminar
 
@@ -64,16 +65,18 @@ namespace PathGrid.UI
 
         public Pane()
         {
-            BackColor = Theme.P.Card;
+            BackColor = Theme.P.Address;
             DoubleBuffered = true;
             Padding = new Padding(0, Theme.S(2), 0, 0);   // a linha do painel ativo
 
             _list = new FileList { Dock = DockStyle.Fill };
             _address = new AddressBar { Dock = DockStyle.Top };
             _filter = new FilterBar { Dock = DockStyle.Bottom, Visible = false };
+            _searchBar = new SearchBar { Dock = DockStyle.Top, Visible = false };
             _status = new PaneStatus { Dock = DockStyle.Bottom };
             // ordem importa no encaixe: o que preenche o meio entra primeiro; o último fica mais na borda
             Controls.Add(_list);
+            Controls.Add(_searchBar);   // abaixo da barra de endereço
             Controls.Add(_address);
             Controls.Add(_filter);
             Controls.Add(_status);
@@ -103,13 +106,19 @@ namespace PathGrid.UI
             _filter.Box.TextChanged += delegate { ApplyFilter(); };
             _status.MouseDown += delegate { _list.Focus(); };
             _refreshTimer.Tick += OnRefreshTick;
+            _searchBar.Box.Confirm = delegate { StartSearch(_searchBar.Box.Text); };
+            _searchBar.Box.Cancel = SearchEscape;
+            _searchBar.CloseClicked = CloseSearch;
+            _searchTimer.Tick += delegate { UpdateSearchLine(); };
+            _list.SortChanged += delegate { if (_search != null) _search.Order = CurrentOrder(); };
             UpdateStatus();
         }
 
         // ------------------------------------------------------------ API
 
         public string CurrentPath { get { return _path; } }
-        public ILocation Provider { get { return FsLocation.Instance; } }
+        // O local que responde pela pasta do painel: o disco, ou um aparelho (celular) quando o caminho é de aparelho.
+        public ILocation Provider { get { return DeviceRules.LocationOf(_path); } }
         public FileList List { get { return _list; } }
         public IList<Item> Selection { get { return _list.SelectedItemsList; } }
         public bool IsLoading { get { return _loading; } }
@@ -130,6 +139,8 @@ namespace PathGrid.UI
                 _list.Reload();
                 UpdateStatus();
                 UiTrace.End();
+                // a busca segue o filtro de ocultos (pastas ocultas não são percorridas): refaz com o de agora
+                if (_search != null) StartSearch(_search.Pattern.Text);
             }
         }
 
@@ -141,6 +152,8 @@ namespace PathGrid.UI
             {
                 if (_highlighted == value) return;
                 _highlighted = value;
+                _list.ActiveLook = value;
+                _status.Active = value;   // o rodapé é do mesmo cartão da lista
                 Invalidate(new Rectangle(0, 0, Width, Padding.Top));
             }
         }
@@ -151,8 +164,115 @@ namespace PathGrid.UI
             Go(Clean(path), null);
         }
 
+        // ------------------------------------------------------------ abas
+
+        // Dentro de um PaneHost a linha do painel ativo é desenhada por ele, acima da faixa de abas.
+        internal bool Hosted
+        {
+            set { Padding = value ? Padding.Empty : new Padding(0, Theme.S(2), 0, 0); }
+        }
+
+        internal NavHistory History { get { return _hist; } }
+
+        // A primeira carga de uma aba: a pasta, a ordem da lista e o item em foco de info. history (pode ser null): o
+        // histórico de uma aba duplicada ou reaberta, já parado na pasta de info.
+        internal void Open(TabInfo info, NavHistory history)
+        {
+            if (IsDisposed || info == null) return;
+            _list.Model.Key = info.Key;
+            _list.Model.Ascending = info.Ascending;
+            _list.Mode = info.View;
+            string path = Clean(info.Path);
+            if (history != null && history.Current != null && SamePath(history.Current, path)) _hist = history;
+            else _hist.Go(path, null);
+            Load(path, null, false);
+            _focusOnLoad = info.Focus;   // depois de Load: só esta carga o usa
+            _focusOnLoadPath = path;
+        }
+
+        string _focusOnLoad, _focusOnLoadPath;   // Open: o item que ganha o foco (sem seleção) quando a pasta listar
+
+        // A aba foi para trás de outra: o vigia da pasta é solto. Ele segura a pasta aberta, e uma aba escondida num
+        // pen drive impediria o "Ejetar" do Windows sem o dono ver por quê. A busca e a listagem em andamento seguem.
+        bool _parked;
+
+        internal void Park()
+        {
+            if (_parked) return;
+            _parked = true;
+            _list.ThumbsPaused = true;   // escondida, não extrai miniaturas e solta quase todas as que guardava
+            StopWatcher();
+            _refreshPending = false;
+            _refreshTimer.Stop();
+        }
+
+        // A aba voltou para a frente: relê a pasta (o que mudou enquanto estava escondida), mantendo seleção, foco e
+        // rolagem, e a releitura abre o vigia de novo. Nos resultados de busca não há vigia nem o que reler.
+        internal void Unpark()
+        {
+            if (!_parked) return;
+            _parked = false;
+            _list.ThumbsPaused = false;
+            if (IsDisposed || _search != null) return;
+            if (_loading) { _refreshPending = true; return; }   // a carga em andamento não abriu vigia: relê ao terminar
+            Load(_path, null, true);
+        }
+
+#if DEV
+        internal bool WatchingForTest { get { return _watch != null; } }
+#endif
+
+        // ------------------------------------------------------------ ejetar
+
+        // O que este painel ainda tem rodando no disco (a listagem ou a busca), e os vigias de todos os painéis que estão
+        // sendo fechados: quem solta uma unidade para o Windows ejetar espera por eles, com prazo.
+        readonly WorkGate _diskWork = new WorkGate();
+        internal static readonly WorkGate WatchClosing = new WorkGate();
+        internal WorkGate DiskWork { get { return _diskWork; } }
+        bool _ejected;   // a unidade foi solta a pedido do Windows e o desfecho ainda não chegou
+
+        // O Windows vai remover a unidade desta pasta: o painel solta tudo o que segura nela. O vigia fecha, as
+        // miniaturas a caminho são canceladas, a busca rodando para (o que já chegou fica na lista) e a listagem em
+        // andamento é abandonada. A lista fica na tela como está até o desfecho.
+        internal void ReleaseForEject()
+        {
+            if (IsDisposed) return;
+            _ejected = true;
+            StopWatcher();
+            _refreshPending = false;
+            _refreshTimer.Stop();
+            _list.ThumbsReset();
+            if (_search != null) { CancelSearch(); return; }
+            if (!_loading) return;
+            if (_cts != null) _cts.Cancel();
+            _gen++;   // o que a listagem ainda entregar não vale
+            _loading = false;
+            _refreshing = false;
+            _list.HoldSort = false;
+            _pendingSelect = null;
+            _afterLoad = null;
+            UpdateStatus();
+        }
+
+        // A remoção não aconteceu: a pasta é relida (mantendo seleção, foco e rolagem) e volta a ser vigiada.
+        internal void RestoreAfterEject()
+        {
+            if (!_ejected || IsDisposed) return;
+            _ejected = false;
+            if (_search != null) return;   // os resultados ficam como estão
+            Load(_path, null, true);
+        }
+
+        // O que se guarda desta aba: a pasta (a de onde a busca partiu, nos resultados), a ordem, o modo de exibição e o
+        // item em foco.
+        internal TabInfo Snapshot()
+        {
+            return new TabInfo { Path = _path, Key = _list.CurrentKey, Ascending = _list.CurrentAscending, Focus = _search != null ? null : FocusPath(), View = _list.Mode };
+        }
+
         public void Back()
         {
+            if (_search != null) { CloseSearch(); return; }   // dos resultados volta-se para a pasta
             NavHistory.Entry e = _hist.Back(FocusPath());
             if (e != null) Load(e.Path, e.Focus, false);
         }
@@ -166,6 +286,7 @@ namespace PathGrid.UI
         // A pasta de onde se veio fica selecionada.
         public void Up()
         {
+            if (_search != null) { CloseSearch(); return; }   // "acima" dos resultados é a pasta da busca
             if (_path.Length == 0) return;
             Go(PathUtil.Parent(_path), _path);
         }
@@ -173,6 +294,7 @@ namespace PathGrid.UI
         // Relê a pasta mantendo seleção, foco, rolagem e filtro; lê de novo o selo USB.
         public void Reload()
         {
+            if (_search != null) { StartSearch(_search.Pattern.Text); return; }   // nos resultados, atualizar é buscar de novo
             // no meio de uma navegação, a seleção que ela ia fazer (a pasta de onde se veio, o foco lembrado) continua valendo
             Load(_path, _loading ? _pendingSelect : null, true);
             UpdateUsb(_path, true);
@@ -216,6 +338,8 @@ namespace PathGrid.UI
         // Sem whole: limpa a lista e mostra os blocos conforme chegam.
         void Load(string path, string select, bool whole)
         {
+            if (IsDisposed) return;   // a aba fechou com um comando ainda a caminho
+            if (_search != null) LeaveSearch();   // qualquer carga de pasta tira os resultados da busca
             UiTrace.Begin("cancelar a anterior");
             if (_cts != null) _cts.Cancel();
             var cts = new CancellationTokenSource();
@@ -241,8 +365,11 @@ namespace PathGrid.UI
                 if (!sameFolder)
                 {
                     StopWatcher();
+                    _list.ThumbsReset();   // as miniaturas da pasta de onde se sai: cancela as que vinham e solta as guardadas
                     _free = -1;
                     CloseFilter(false);
+                    Action changed = FolderChanged;
+                    if (changed != null) changed();
                 }
                 SetRootMode(path.Length == 0);
                 _list.Model.SetItems(null);
@@ -260,14 +387,21 @@ namespace PathGrid.UI
             else if (!whole) _clock = null;
 #endif
             UpdateStatus();
-            bool wantWatcher = path.Length > 0 && (_watch == null || !SamePath(_watchPath, path));
-            ILocation loc = Provider;
+            bool wantWatcher = !_parked && path.Length > 0 && !DevicePath.Is(path) && (_watch == null || !SamePath(_watchPath, path));
+            ILocation loc = DeviceRules.LocationOf(path);
             CancellationToken ct = cts.Token;
             _deliverMs = 0;
             ListModel m = _list.Model;
             var order = new SortOrder { Key = m.Key, Ascending = m.Ascending, KeepOrder = m.KeepOrder };
             UiTrace.Begin("lançar a listagem");
-            Starter.Shared.Run(delegate { Work(loc, gen, path, select, whole, wantWatcher, order, ct); });
+            _ejected = false;   // qualquer carga nova vale por cima de uma unidade que tinha sido solta
+            WorkGate gate = _diskWork;
+            gate.Enter();
+            Starter.Shared.Run(delegate
+            {
+                try { Work(loc, gen, path, select, whole, wantWatcher, order, ct); }
+                finally { gate.Exit(); }
+            });
             UiTrace.End();
         }
 
@@ -275,8 +409,9 @@ namespace PathGrid.UI
         {
             public SortKey Key;
             public bool Ascending, KeepOrder;
+            public bool Folder;   // resultados de busca: a chave Type ordena pela pasta do item
 
-            public ListModel.Prepared Prepare(IList<Item> items) { return ListModel.Prepare(items, Key, Ascending, KeepOrder); }
+            public ListModel.Prepared Prepare(IList<Item> items) { return ListModel.Prepare(items, Key, Ascending, KeepOrder, Folder); }
         }
 
         // Thread de trabalho.
@@ -405,9 +540,15 @@ namespace PathGrid.UI
             if (whole) UiTrace.Write("reload-delivery", deliver + " ms, " + rest.Count + " itens (" + _path + ")");
 #endif
             _free = free;
-            if (w != null) StartWatcher(w);
+            if (w != null)
+            {
+                if (_parked) DisposeLater(w);   // a aba foi para trás com a listagem a caminho: nada segura a pasta
+                else StartWatcher(w);
+            }
             // o intervalo do vigia conta também o que a interface gastou para mostrar
             Done(select, ms + _deliverMs);
+            // um celular bloqueado, ou que ainda não confiou no computador, aparece vazio: diz o que fazer
+            if (_list.Model.Count == 0 && DevicePath.Parts(_path).Length == 1) Say(DeviceRules.TextEmptyDevice);
         }
 
         void ShowRoots(IList<RootEntry> roots, string select, int ms)
@@ -436,6 +577,17 @@ namespace PathGrid.UI
             _pendingSelect = null;
             _lastLoadMs = ms;
             if (select != null) SelectPath(select);
+            if (_focusOnLoad != null)
+            {
+                // só na pasta pedida: se ela não abriu e o painel foi parar em outra, não há o que focar
+                string focus = _focusOnLoad;
+                _focusOnLoad = null;
+                if (select == null && _search == null && SamePath(_path, _focusOnLoadPath))
+                {
+                    int i = IndexOfPath(focus);
+                    if (i >= 0) _list.FocusByName(_list.Model[i].Name);
+                }
+            }
             PlaceEditor();
             UpdateStatus();
 #if DEV
@@ -573,11 +725,26 @@ namespace PathGrid.UI
                 dir = it.Path;
                 row = at;
             }
+            else if (_search != null) return DragDropEffects.None;   // o fundo dos resultados não é uma pasta
             else dir = _path;
+            return DropEffectInto(_dropPaths, dir, e);
+        }
+
+        // O efeito de soltar paths na pasta dir (a lista e as abas usam a mesma regra): Shift move, Ctrl copia, sem
+        // tecla depende de ser a mesma unidade. Sem disco.
+        internal static DragDropEffects DropEffectInto(string[] paths, string dir, DragEventArgs e)
+        {
+            if (paths == null || paths.Length == 0) return DragDropEffects.None;
             // em "Este Computador" só uma unidade ou pasta sob o cursor é destino
             if (string.IsNullOrEmpty(dir)) return DragDropEffects.None;
             const int shiftKey = 4, ctrlKey = 8;
-            int effect = CommandRules.DropEffect((e.KeyState & ctrlKey) != 0, (e.KeyState & shiftKey) != 0, _dropPaths[0], dir,
+            if (DevicePath.Is(dir))
+            {
+                // para um aparelho só se copia, e só para dentro de um armazenamento dele
+                bool canCopy = (e.AllowedEffect & DragDropEffects.Copy) != 0 && (e.KeyState & shiftKey) == 0;
+                return canCopy && DeviceRules.CheckTransfer(false, paths[0], dir) == null ? DragDropEffects.Copy : DragDropEffects.None;
+            }
+            int effect = CommandRules.DropEffect((e.KeyState & ctrlKey) != 0, (e.KeyState & shiftKey) != 0, paths[0], dir,
                 (e.AllowedEffect & DragDropEffects.Copy) != 0, (e.AllowedEffect & DragDropEffects.Move) != 0);
             if (effect == CommandRules.DropCopy) return DragDropEffects.Copy;
             if (effect == CommandRules.DropMove) return DragDropEffects.Move;
@@ -598,6 +765,9 @@ namespace PathGrid.UI
             if (!_list.Focused) _list.Focus();
             IList<Item> sel = Selection;
             if (sel.Count == 0 && _path.Length == 0) return;   // fundo de "Este Computador": sem menu
+            // um aparelho não é uma pasta do Windows: o menu é o do programa
+            // os resultados da busca também: os itens vêm de pastas diferentes e o fundo não é uma pasta
+            if (_search != null || DevicePath.Is(_path) || (sel.Count > 0 && DevicePath.Is(sel[0].Path))) { ShowOwnMenu(form, screen, sel); return; }
             bool shown;
             ShellMenu.VerbHandler = delegate(string verb) { return RunMenuVerb(form, verb, sel); };
             try
@@ -632,17 +802,26 @@ namespace PathGrid.UI
         {
             bool any = sel.Count > 0;
             var menu = new ContextMenuStrip { Renderer = new MenuRenderer(), ShowImageMargin = false, Font = Theme.F(9.5f) };
+            bool results = _search != null;
             OwnItem(menu, "Abrir", any, delegate { Commands.Open(form, sel[0]); });
+            if (results) OwnItem(menu, SearchRules.TextMenuShowInFolder, any, ShowInFolder);
             menu.Items.Add(new ToolStripSeparator());
             OwnItem(menu, "Copiar", any, delegate { Commands.ClipboardCopy(form, false); });
             OwnItem(menu, "Recortar", any, delegate { Commands.ClipboardCopy(form, true); });
             string pasteDir = CommandRules.MenuPasteDir(_path, sel);
+            // nos resultados só se cola dentro de uma pasta selecionada
+            if (results && !(sel.Count == 1 && sel[0].IsDir)) pasteDir = null;
             OwnItem(menu, "Colar", !string.IsNullOrEmpty(pasteDir), delegate { Commands.PasteInto(form, pasteDir); });
             menu.Items.Add(new ToolStripSeparator());
-            OwnItem(menu, "Renomear", any, delegate { Commands.Rename(form); });
+            OwnItem(menu, "Renomear", any && !results, delegate { Commands.Rename(form); });
             OwnItem(menu, "Excluir", any, delegate { Commands.Delete(form, false); });
             menu.Items.Add(new ToolStripSeparator());
             OwnItem(menu, "Propriedades", any, delegate { Commands.Properties(form); });
+            if (results)
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                OwnItem(menu, SearchRules.TextMenuClose, true, CloseSearch);
+            }
             // o clique no item chega depois de o menu fechar: descarta depois
             menu.Closed += delegate
             {
@@ -684,6 +863,9 @@ namespace PathGrid.UI
         internal bool ProbeMenu(out int count, out List<string> verbs)
         {
             IList<Item> sel = Selection;
+            count = 0;
+            verbs = new List<string>();
+            if (DevicePath.Is(_path)) return false;   // aparelho: o menu é o do programa
             return ShellMenu.Probe(_list, sel.Count > 0 ? PathsOf(sel) : null, _path, out count, out verbs);
         }
 #endif
@@ -694,6 +876,7 @@ namespace PathGrid.UI
         // do caminho descarta then.
         public void ReloadSelect(string path, Action then)
         {
+            if (_search != null) { SearchPrune(); return; }   // nos resultados não há pasta a reler: sai o que sumiu
             _afterLoad = then;
             Load(_path, path, true);
         }
@@ -711,6 +894,7 @@ namespace PathGrid.UI
         // termina com EndRename (deu certo) ou RenameFailed (a edição continua). Devolve false se o item não está na lista.
         public bool BeginRename(string path, Action<string> commit)
         {
+            if (IsDisposed) return false;
             EndRename();
             Item it = ShownItem(path);
             if (it == null || commit == null) return false;
@@ -764,7 +948,7 @@ namespace PathGrid.UI
         // O nome não serviu: a edição continua, com o foco na caixa.
         public void RenameFailed()
         {
-            if (_editPath == null) return;
+            if (_editPath == null || IsDisposed) return;
             _editBusy = false;
             _editor.Box.Focus();
         }
@@ -914,13 +1098,18 @@ namespace PathGrid.UI
         {
             if (box == null) return;
             FileSystemWatcher w = box.W, s = box.Self;
+            WatchClosing.Enter();
             Starter.Shared.Run(delegate
             {
-                try { w.EnableRaisingEvents = false; w.Dispose(); }
-                catch (Exception) { }
-                if (s != null)
-                    try { s.EnableRaisingEvents = false; s.Dispose(); }
+                try
+                {
+                    try { w.EnableRaisingEvents = false; w.Dispose(); }
                     catch (Exception) { }
+                    if (s != null)
+                        try { s.EnableRaisingEvents = false; s.Dispose(); }
+                        catch (Exception) { }
+                }
+                finally { WatchClosing.Exit(); }
             });
         }
 
@@ -961,6 +1150,7 @@ namespace PathGrid.UI
         void OnRefreshTick(object sender, EventArgs e)
         {
             _refreshTimer.Stop();
+            if (_search != null) { _refreshPending = false; return; }   // os resultados não se releem sozinhos
             if (_loading || !_refreshPending) return;   // a carga em andamento rearma ao terminar
             _refreshPending = false;
             UiTrace.Begin("vigia: pedir releitura");
@@ -1049,7 +1239,7 @@ namespace PathGrid.UI
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            bool inFilter = _filter.Box.Focused;
+            bool inFilter = _filter.Box.Focused, inSearch = _searchBar.Box.Focused;
             // na edição do nome, navegar ou reler jogaria fora o que foi digitado: as teclas ficam com a caixa
             if (_editPath != null && _editor.Box.Focused) return base.ProcessCmdKey(ref msg, keyData);
             switch (keyData)
@@ -1058,6 +1248,10 @@ namespace PathGrid.UI
                 case Keys.Alt | Keys.Right: Forward(); return true;
                 case Keys.Control | Keys.R: Reload(); return true;
                 case Keys.Control | Keys.L: _address.BeginEdit(); return true;
+                case Keys.Control | Keys.F: BeginSearch(); return true;
+                case Keys.Control | Keys.Enter:
+                    if (_search != null && _list.Focused) { ShowInFolder(); return true; }
+                    break;
                 case Keys.Back:
                     if (_list.Focused)
                     {
@@ -1072,8 +1266,13 @@ namespace PathGrid.UI
                     break;
                 case Keys.Escape:
                     if (inFilter || (_list.Focused && _filter.Visible)) { CloseFilter(true); return true; }
+                    // busca rodando: cancela (os resultados ficam); parada: fecha e volta para a pasta
+                    if (_list.Focused && (_search != null || _searchBar.Visible)) { SearchEscape(); return true; }
                     break;
                 case Keys.Down:
+                    if (inSearch) { _list.Focus(); return true; }
+                    if (inFilter) { _list.Focus(); return true; }
+                    break;
                 case Keys.Enter:
                     if (inFilter) { _list.Focus(); return true; }
                     break;
@@ -1088,7 +1287,335 @@ namespace PathGrid.UI
             if (h != null) h();
         }
 
+        // ------------------------------------------------------------ comparar pastas
+
+        CompareResult _compare;   // null: sem comparação na tela
+        bool _compareLeft;
+
+        // A comparação que vale para este painel (null tira as marcas). left: este é o painel esquerdo dela.
+        internal void SetCompare(CompareResult result, bool left)
+        {
+            if (_compare == null && result == null) return;
+            _compare = result;
+            _compareLeft = left;
+            if (result == null) _list.SetCompare(null, left);
+            else _list.SetCompare(delegate(Item it) { return result.Find(left, it); }, left);
+            UpdateStatus();
+        }
+
+        // As linhas da comparação mudaram (um painel releu a pasta): as marcas e o resumo deste lado são refeitos.
+        internal void CompareChanged()
+        {
+            if (_compare == null) return;
+            _list.Invalidate();
+            UpdateStatus();
+        }
+
+        // ------------------------------------------------------------ busca
+
+        // Ctrl+F: busca por nome a partir da pasta aberta, descendo às subpastas, numa thread de trabalho. Os resultados
+        // entram na lista conforme chegam e ela continua sendo uma lista de arquivos: selecionar, ordenar, abrir, copiar,
+        // mover, excluir e arrastar valem; o que precisa de uma pasta só (colar, nova pasta, renomear, compactar) não.
+        // CurrentPath continua sendo a pasta de onde a busca partiu. Esc com a busca rodando cancela e deixa o que já
+        // chegou; Esc de novo (ou voltar, subir, ir para outra pasta) fecha os resultados.
+        sealed class SearchSession
+        {
+            public SearchPattern Pattern;
+            public readonly SearchProgress Progress = new SearchProgress();
+            public SearchState State = SearchState.Running;
+            public volatile SortOrder Order;   // a ordem da lista agora: a thread da busca prepara cada bloco nela
+            public string Root;
+        }
+
+        readonly SearchBar _searchBar;
+        readonly Timer _searchTimer = new Timer { Interval = Tuning.SearchProgressMs };
+        SearchSession _search;                 // null: a lista mostra uma pasta
+        bool _pruning, _pruneAgain;
+
+        // A lista mostra resultados de busca (rodando ou não).
+        public bool InSearch { get { return _search != null; } }
+        public bool Searching { get { return _search != null && _search.State == SearchState.Running; } }
+
+#if DEV
+        // Para o condutor de teste: a linha da busca, e uma espera por pasta para a foto pegar resultados chegando.
+        internal string SearchLineForTest { get { return _searchBar.Visible ? _searchBar.Info : null; } }
+        internal bool SearchBoxFocused { get { return _searchBar.Box.Focused; } }
+        internal string SearchBoxText { get { return _searchBar.Visible ? _searchBar.Box.Text : null; } }
+        internal static volatile int SearchDelayMsForTest;
+#endif
+
+        // Abre a caixa da busca (com o texto da última, selecionado). Enter busca.
+        public void BeginSearch()
+        {
+            if (_path.Length == 0) { Say(SearchRules.TextNotInComputer); return; }
+            if (!_searchBar.Visible)
+            {
+                if (_search == null) _searchBar.Info = SearchRules.TextHint;
+                _searchBar.Visible = true;
+            }
+            _searchBar.Box.Focus();
+            _searchBar.Box.SelectAll();
+        }
+
+        // Busca text a partir da pasta aberta. Um texto que não serve fica na caixa, com o motivo na linha da busca.
+        public void StartSearch(string text)
+        {
+            if (IsDisposed) return;
+            if (_path.Length == 0) { Say(SearchRules.TextNotInComputer); return; }
+            string error;
+            SearchPattern pattern = SearchPattern.Parse(text, out error);
+            _searchBar.Visible = true;
+            if (_searchBar.Box.Text != (text ?? "")) _searchBar.Box.Text = text ?? "";
+            if (pattern == null)
+            {
+                if (_search == null) _searchBar.Info = error;
+                else Say(error);
+                _searchBar.Box.Focus();
+                return;
+            }
+            UiTrace.Begin("busca: começar");
+            try
+            {
+                if (_cts != null) _cts.Cancel();   // a listagem ou a busca de antes
+                var cts = new CancellationTokenSource();
+                _cts = cts;
+                int gen = ++_gen;
+                bool fresh = _search == null;
+                _loading = false;
+                _refreshing = false;
+                _pendingSelect = null;
+                _afterLoad = null;
+                EndRename();
+                _refreshPending = false;
+                _refreshTimer.Stop();
+                StopWatcher();
+                CloseFilter(false);
+                if (fresh)
+                {
+                    // a lista deixa de ser a pasta: o que valia para ela (a comparação de pastas) termina
+                    Action changed = FolderChanged;
+                    if (changed != null) changed();
+                }
+                SetRootMode(false);
+                _list.HoldSort = false;   // a ordem pode mudar com os resultados chegando
+                var s = new SearchSession { Pattern = pattern, Root = _path };
+                _search = s;
+                _list.SearchBase = _path;
+                _list.Model.SetItems(null);
+                _list.Model.Apply();
+                _list.Reload();
+                s.Order = CurrentOrder();
+                _searchTimer.Start();
+                UpdateSearchLine();
+                UpdateStatus();
+                ILocation loc = DeviceRules.LocationOf(_path);
+                string root = _path;
+                bool hidden = ShowHidden;
+                CancellationToken ct = cts.Token;
+                _ejected = false;
+                WorkGate gate = _diskWork;
+                gate.Enter();
+                Starter.Shared.Run(delegate
+                {
+                    try { SearchWork(loc, gen, root, s, hidden, ct); }
+                    finally { gate.Exit(); }
+                });
+                _list.Focus();
+            }
+            finally { UiTrace.End(); }
+        }
+
+        SortOrder CurrentOrder()
+        {
+            return new SortOrder { Key = _list.Model.Key, Ascending = _list.Model.Ascending, KeepOrder = false, Folder = true };
+        }
+
+        // Thread de trabalho. Os achados são juntados e entregues no máximo a cada Tuning.ListRedrawMs, já ordenados.
+        void SearchWork(ILocation loc, int gen, string root, SearchSession s, bool hidden, CancellationToken ct)
+        {
+            var batch = new List<Item>();
+            bool first = true;
+            int lastPost = Environment.TickCount;
+            Action flush = delegate
+            {
+                if (batch.Count == 0) return;
+                int now = Environment.TickCount;
+                if (!first && unchecked(now - lastPost) < Tuning.ListRedrawMs) return;
+                ListModel.Prepared b = s.Order.Prepare(batch);
+                batch = new List<Item>();
+                first = false;
+                lastPost = now;
+                Post(gen, delegate { AddSearchChunk(s, b); }, null);
+            };
+            bool cancelled = false;
+            string failure = null;
+            try
+            {
+                FolderSearch.Run(loc, root, s.Pattern, hidden, s.Progress,
+                    delegate(IList<Item> hits) { batch.AddRange(hits); flush(); },
+                    delegate
+                    {
+                        flush();
+#if DEV
+                        int wait = SearchDelayMsForTest;
+                        if (wait > 0) ct.WaitHandle.WaitOne(wait);
+#endif
+                    }, ct);
+            }
+            catch (OperationCanceledException) { cancelled = true; }
+            catch (Exception ex)
+            {
+                Log.Error("Busca", ex);
+                failure = ex.Message;
+            }
+            IList<string> skipped = s.Progress.SkippedPaths;
+            if (skipped.Count > 0)
+                Log.Info("Busca", s.Progress.FoldersSkipped + " pastas puladas em " + root + "; as primeiras: " + string.Join(" | ", skipped));
+            // cancelada pelo Esc, a geração ainda é a mesma e o que já foi achado entra; trocada por outra carga, nada chega
+            ListModel.Prepared rest = s.Order.Prepare(batch);
+            Post(gen, delegate { FinishSearch(s, rest, cancelled, failure); }, null);
+        }
+
+        void AddSearchChunk(SearchSession s, ListModel.Prepared batch)
+        {
+            if (_search != s) return;
+            UiTrace.Begin("busca: entrega de bloco (" + batch.Count + " itens)");
+            try
+            {
+                _list.Model.Merge(batch);
+                _list.Reload();
+                UpdateStatus();
+            }
+            finally { UiTrace.End(); }
+        }
+
+        void FinishSearch(SearchSession s, ListModel.Prepared rest, bool cancelled, string failure)
+        {
+            if (_search != s) return;
+            if (rest.Count > 0)
+            {
+                _list.Model.Merge(rest);
+                _list.Reload();
+            }
+            s.State = cancelled ? SearchState.Cancelled : SearchState.Done;
+            _searchTimer.Stop();
+            UpdateSearchLine();
+            UpdateStatus();
+            if (failure != null) Say("A busca parou: " + failure);
+            Action h = Loaded;   // a lista terminou de chegar, como no fim da listagem de uma pasta
+            if (h != null) h();
+        }
+
+        void UpdateSearchLine()
+        {
+            SearchSession s = _search;
+            if (s == null) return;
+            _searchBar.Info = SearchRules.Status(s.Pattern.Text, s.State, s.Progress);
+        }
+
+        // Esc: para a busca que está rodando (o que já chegou fica na lista).
+        public void CancelSearch()
+        {
+            SearchSession s = _search;
+            if (s == null || s.State != SearchState.Running) return;
+            if (_cts != null) _cts.Cancel();   // a thread da busca entrega o que tinha e FinishSearch fecha a conta
+        }
+
+        // Esc na caixa ou na lista: cancela a busca rodando; parada (ou só com a caixa aberta), fecha.
+        void SearchEscape()
+        {
+            if (Searching) { CancelSearch(); _list.Focus(); }
+            else CloseSearch();
+        }
+
+        // Tira os resultados e volta a mostrar a pasta de onde a busca partiu.
+        public void CloseSearch()
+        {
+            if (_search == null)
+            {
+                bool focused = _searchBar.ContainsFocus;
+                _searchBar.Visible = false;
+                if (focused) _list.Focus();
+                return;
+            }
+            Load(_path, null, false);
+            _list.Focus();
+        }
+
+        // Só o estado: quem chama carrega uma pasta em seguida (Load cancela a thread da busca e troca a geração).
+        void LeaveSearch()
+        {
+            _search = null;
+            _pruneAgain = false;
+            _searchTimer.Stop();
+            bool focused = _searchBar.ContainsFocus;
+            _searchBar.Visible = false;
+            _list.SearchBase = null;
+            CloseFilter(false);   // o filtro valia para os resultados
+            if (focused) _list.Focus();
+        }
+
+        // "Abrir local do item" (Ctrl+Enter): vai para a pasta do resultado, com ele selecionado.
+        public void ShowInFolder()
+        {
+            if (_search == null) return;
+            IList<Item> sel = Selection;
+            Item it = sel.Count == 1 ? sel[0] : _list.FocusedItemOrNull;
+            if (it == null) { Say(SearchRules.TextPickOne); return; }
+            string dir = SearchRules.FolderOf(it);
+            if (string.IsNullOrEmpty(dir)) { Say(SearchRules.TextPickOne); return; }
+            Go(Clean(dir), it.Path);
+        }
+
+        // Depois de uma operação de arquivo (mover, excluir, desfazer): os resultados que não existem mais saem da lista.
+        // A consulta ao disco roda fora da thread da interface; os itens que ficam são os mesmos objetos, e a seleção
+        // segue com eles. Uma lista maior que Tuning.SearchPruneMax, ou de um aparelho, não é conferida (Ctrl+R busca de novo).
+        internal void SearchPrune()
+        {
+            SearchSession s = _search;
+            if (s == null) return;
+            if (_pruning) { _pruneAgain = true; return; }
+            if (DevicePath.Is(_path)) return;
+            Item[] items = _list.Model.AllItems();
+            if (items.Length == 0 || items.Length > Tuning.SearchPruneMax) return;
+            ILocation loc = DeviceRules.LocationOf(_path);
+            int gen = _gen;
+            _pruning = true;
+            Starter.Shared.Run(delegate
+            {
+                var gone = new HashSet<Item>();
+                foreach (Item it in items)
+                {
+                    try { if (loc.Stat(it.Path) == null) gone.Add(it); }
+                    catch (Exception) { }   // sem resposta: fica na lista
+                }
+                Post(gen, delegate
+                {
+                    _pruning = false;
+                    if (_search != s) return;
+                    if (gone.Count > 0)
+                    {
+                        var kept = new List<Item>();
+                        foreach (Item it in _list.Model.AllItems())
+                            if (!gone.Contains(it)) kept.Add(it);
+                        _list.Model.Replace(CurrentOrder().Prepare(kept));
+                        _list.Reload();
+                        UpdateStatus();
+                    }
+                    if (_pruneAgain)
+                    {
+                        _pruneAgain = false;
+                        SearchPrune();
+                    }
+                }, delegate { _pruning = false; });
+            });
+        }
+
         // ------------------------------------------------------------ linha de estado
+
+#if DEV
+        internal string StatusTextForTest { get { return _status.Message; } }
+#endif
 
         void StatusSoon()
         {
@@ -1102,27 +1629,88 @@ namespace PathGrid.UI
             finally { UiTrace.End(); }
         }
 
+        // Ler a seleção custa uma mensagem ao controle por linha: com dezenas de milhares de selecionados (e não todos)
+        // a soma dos tamanhos prendia a interface por mais de 100 ms. A contagem sai na hora; acima de
+        // Tuning.StatusSumMax a soma é feita em fatias e o tamanho entra no texto quando ela termina.
+        Timer _sumTimer;
+        int _sumRow, _sumVersion;
+        long _sumSize;
+        bool _sumFiles;
+
         void UpdateStatusNow()
+        {
+            if (_sumTimer != null) _sumTimer.Stop();
+            ListModel m = _list.Model;
+            int count = 0;
+            long size = 0;
+            bool files = false;
+            if (!(_loading && !_refreshing && m.Count == 0))
+            {
+                count = _list.SelectedCount;
+                if (count > 0 && (count <= Tuning.StatusSumMax || count == m.Count))
+                {
+                    foreach (Item it in _list.SelectedItemsList)   // tudo selecionado: sem perguntar ao controle
+                        if (!it.IsDir) { size += Math.Max(0, it.Size); files = true; }
+                }
+                else if (count > 0)
+                {
+                    _sumRow = 0;
+                    _sumSize = 0;
+                    _sumFiles = false;
+                    _sumVersion = _list.ListVersion;
+                    if (_sumTimer == null)
+                    {
+                        _sumTimer = new Timer { Interval = 1 };
+                        _sumTimer.Tick += delegate { SumSlice(); };
+                    }
+                    _sumTimer.Start();
+                }
+            }
+            ShowStatus(count, size, files);
+        }
+
+        void SumSlice()
+        {
+            UiTrace.Begin("linha de estado: soma em fatias");
+            try
+            {
+                // A seleção mudou e a linha de estado já vai ser refeita: esta soma não vale mais. A lista foi trocada sem
+                // esse aviso: recomeça agora, com a lista nova.
+                if (_statusTimer.Enabled)
+                {
+                    _sumTimer.Stop();
+                    return;
+                }
+                if (_list.ListVersion != _sumVersion)
+                {
+                    UpdateStatusNow();
+                    return;
+                }
+                if (!_list.SumSelected(ref _sumRow, ref _sumSize, ref _sumFiles, Tuning.StatusSliceMs)) return;
+                _sumTimer.Stop();
+                ShowStatus(_list.SelectedCount, _sumSize, _sumFiles);
+            }
+            finally { UiTrace.End(); }
+        }
+
+        void ShowStatus(int count, long size, bool files)
         {
             ListModel m = _list.Model;
             string text;
             if (_loading && !_refreshing && m.Count == 0) text = "Carregando…";
             else
             {
-                IList<Item> sel = _list.SelectedItemsList;
-                if (sel.Count > 0)
+                if (count > 0)
                 {
-                    long size = 0;
-                    bool files = false;
-                    foreach (Item it in sel)
-                        if (!it.IsDir) { size += Math.Max(0, it.Size); files = true; }
-                    text = Format.Count(sel.Count) + (sel.Count == 1 ? " selecionado" : " selecionados");
+                    text = Format.Count(count) + (count == 1 ? " selecionado" : " selecionados");
                     if (files) text += " · " + Format.Size(size);
                 }
                 else text = Format.Count(m.Count) + (m.Count == 1 ? " item" : " itens");
                 if (_loading && !_refreshing) text += " · carregando…";
+                else if (_compare != null) text += " · " + _compare.SideNote(_compareLeft);
             }
-            if (_path.Length > 0 && _free >= 0) text += " · " + Format.Size(_free) + " livres";
+            if (_search != null) text += " · resultados da busca";
+            else if (_path.Length > 0 && _free >= 0) text += " · " + Format.Size(_free) + " livres";
             _status.Message = text;
         }
 
@@ -1165,7 +1753,7 @@ namespace PathGrid.UI
         {
             string s = (text ?? "").Trim().Trim('"').Trim().Replace('/', '\\');
             if (s.Length == 0 || string.Equals(s, AddressBar.ComputerName, StringComparison.OrdinalIgnoreCase)) return "";
-            bool rooted = (s.Length >= 2 && s[1] == ':') || s.StartsWith(@"\\");
+            bool rooted = (s.Length >= 2 && s[1] == ':') || s.StartsWith(@"\\") || DevicePath.Is(s);
             if (rooted) return s;
             if (_path.Length == 0)
             {
@@ -1203,6 +1791,7 @@ namespace PathGrid.UI
         {
             string s = (path ?? "").Trim();
             if (s.Length == 0) return "";
+            if (DevicePath.Is(s)) return DevicePath.Clean(s);
             if (s.Length >= 2 && s[1] == ':') s = char.ToUpperInvariant(s[0]) + s.Substring(1);
             if (s.Length == 2 && s[1] == ':') return s + "\\";
             if (s.Length > 3 && s.EndsWith("\\"))
@@ -1215,8 +1804,8 @@ namespace PathGrid.UI
 
         // ------------------------------------------------------------ tema e desenho
 
-        public void ApplyTheme(Color surface) { BackColor = Theme.P.Card; Invalidate(); }
-        public Color Surface { get { return Theme.P.Card; } }
+        public void ApplyTheme(Color surface) { BackColor = Theme.P.Address; Invalidate(); }
+        public Color Surface { get { return Theme.P.Address; } }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -1240,6 +1829,8 @@ namespace PathGrid.UI
                 if (_cts != null) _cts.Cancel();
                 StopWatcher();
                 _statusTimer.Dispose();
+                _searchTimer.Dispose();
+                if (_sumTimer != null) _sumTimer.Dispose();
                 _refreshTimer.Dispose();
             }
             base.Dispose(disposing);
@@ -1254,8 +1845,8 @@ namespace PathGrid.UI
 
             public FilterBar()
             {
-                BackColor = Theme.P.Card;
-                Box = new TextBox { BorderStyle = BorderStyle.None, Font = Theme.F(9.5f), BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
+                BackColor = Theme.P.Address;
+                Box = new PTextBox(Theme.F(9.5f)) { BorderStyle = BorderStyle.None, BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
                 Controls.Add(Box);
                 Height = Theme.S(38);
             }
@@ -1270,7 +1861,7 @@ namespace PathGrid.UI
                 Box.Bounds = new Rectangle(f.X + Theme.S(30), f.Y + (f.Height - h) / 2, Math.Max(0, f.Width - Theme.S(40)), h);
             }
 
-            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Card; Invalidate(); }
+            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Address; Invalidate(); }
             public override Color Surface { get { return Theme.P.Input; } }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -1288,6 +1879,76 @@ namespace PathGrid.UI
             }
         }
 
+        // Caixa da busca, abaixo da barra de endereço: o campo e, embaixo dele, a linha da busca (resultados, pastas vistas
+        // e puladas).
+        sealed class SearchBar : PControl
+        {
+            public readonly EditBox Box;
+            public Action CloseClicked;
+            string _info = "";
+
+            public string Info
+            {
+                get { return _info; }
+                set
+                {
+                    value = value ?? "";
+                    if (value == _info) return;
+                    _info = value;
+                    Invalidate();
+                }
+            }
+
+            public SearchBar()
+            {
+                BackColor = Theme.P.Address;
+                Box = new EditBox { Font = Theme.F(9.5f), BorderStyle = BorderStyle.None, BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
+                Controls.Add(Box);
+                Height = Theme.S(60);
+            }
+
+            Rectangle Field { get { return new Rectangle(Theme.S(8), Theme.S(6), Math.Max(0, Width - Theme.S(16)), Theme.S(28)); } }
+            Rectangle CloseRect { get { Rectangle f = Field; return new Rectangle(f.Right - Theme.S(28), f.Y, Theme.S(28), f.Height); } }
+
+            protected override void OnLayout(LayoutEventArgs e)
+            {
+                base.OnLayout(e);
+                if (Box == null) return;
+                Rectangle f = Field;
+                int h = Box.PreferredHeight;
+                Box.Bounds = new Rectangle(f.X + Theme.S(30), f.Y + (f.Height - h) / 2, Math.Max(0, f.Width - Theme.S(62)), h);
+            }
+
+            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Address; Invalidate(); }
+            public override Color Surface { get { return Theme.P.Input; } }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                if (CloseRect.Contains(e.Location)) { Action h = CloseClicked; if (h != null) h(); }
+                else Box.Focus();
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Palette p = Theme.P;
+                g.Clear(BackColor);
+                using (var pen = new Pen(p.Border)) g.DrawLine(pen, 0, Height - 1, Width, Height - 1);
+                Theme.Hq(g);
+                Rectangle f = Field;
+                var r = new RectangleF(f.X + 0.5f, f.Y + 0.5f, f.Width - 1, f.Height - 1);
+                Theme.FillRound(g, p.Input, r, Theme.Sf(6));
+                Theme.DrawRound(g, p.Blue, r, Theme.Sf(6), Theme.Sf(1.5f));
+                Theme.Glyph(g, G.Search, 10f, p.Text2, new Rectangle(f.X + Theme.S(6), f.Y, Theme.S(20), f.Height));
+                Theme.Glyph(g, G.Close, 8f, p.Text2, CloseRect);
+                Theme.Text(g, _info, Theme.F(9f), p.Text2,
+                    new Rectangle(Theme.S(10), f.Bottom + Theme.S(3), Math.Max(0, Width - Theme.S(20)), Math.Max(0, Height - f.Bottom - Theme.S(5))),
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
+        }
+
         // Caixa da edição do nome, por cima da célula do nome (filha da lista).
         sealed class NameEditor : PControl
         {
@@ -1296,7 +1957,7 @@ namespace PathGrid.UI
             public NameEditor()
             {
                 BackColor = Theme.P.CardHi;   // a linha em edição está selecionada
-                Box = new EditBox { BorderStyle = BorderStyle.None, Font = Theme.F(9.5f), BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
+                Box = new EditBox { Font = Theme.F(9.5f), BorderStyle = BorderStyle.None, BackColor = Theme.P.Input, ForeColor = Theme.P.Text };
                 Controls.Add(Box);
             }
 
@@ -1323,7 +1984,7 @@ namespace PathGrid.UI
         }
 
         // Enter e Esc são da caixa: chegam aqui antes do painel e da janela.
-        sealed class EditBox : TextBox
+        sealed class EditBox : PTextBox
         {
             public Action Confirm, Cancel;
 
@@ -1352,13 +2013,30 @@ namespace PathGrid.UI
                 }
             }
 
+            bool _active;
+
+            // O painel é o ativo: o rodapé acompanha o cartão da lista (o claro no ativo, o apagado no outro).
+            public bool Active
+            {
+                get { return _active; }
+                set
+                {
+                    if (_active == value) return;
+                    _active = value;
+                    BackColor = CardNow;
+                    Invalidate();
+                }
+            }
+
+            Color CardNow { get { return _active ? Theme.P.Card : Theme.P.CardDim; } }
+
             public PaneStatus()
             {
-                BackColor = Theme.P.Card;
+                BackColor = CardNow;
                 Height = Theme.S(26);
             }
 
-            public override void ApplyTheme(Color surface) { BackColor = Theme.P.Card; Invalidate(); }
+            public override void ApplyTheme(Color surface) { BackColor = CardNow; Invalidate(); }
 
             protected override void OnPaint(PaintEventArgs e)
             {

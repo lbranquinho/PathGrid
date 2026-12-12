@@ -130,7 +130,53 @@ namespace PathGrid.Core
         }
 
         // deleted só é chamado para o que esta chamada de fato apagou (o que já tinha sumido não conta).
+        // Sem recursão: as pastas abertas ficam numa lista, da de cima para a de dentro, e a árvore pode ter os milhares
+        // de níveis que o caminho mais longo do Windows permite sem depender da pilha de quem chama.
         static void DeleteChild(SafeFileHandle dir, string name, string path, Action checkpoint, Action<string> deleted)
+        {
+            var open = new List<OpenFolder>();
+            try
+            {
+                OpenFolder top = Enter(dir, name, path, deleted);
+                if (top != null) open.Add(top);
+                while (open.Count > 0)
+                {
+                    OpenFolder cur = open[open.Count - 1];
+                    if (cur.Next < cur.Names.Count)
+                    {
+                        string child = cur.Names[cur.Next++];
+                        if (checkpoint != null) checkpoint();   // pausa e cancelamento entre um item e outro
+                        OpenFolder sub = Enter(cur.Handle, child, PathUtil.Combine(cur.Path, child), deleted);
+                        if (sub != null) open.Add(sub);
+                        continue;
+                    }
+                    RemoveEmptied(cur.Parent, cur.Name, cur.Handle, cur.Attrs, cur.Path);
+                    open.RemoveAt(open.Count - 1);
+                    cur.Handle.Dispose();
+                    if (deleted != null) deleted(cur.Path);   // sai quando o último handle fecha
+                }
+            }
+            finally
+            {
+                // Parou no meio (erro, pausa cancelada): solta as pastas presas, da de dentro para a de cima.
+                for (int i = open.Count - 1; i >= 0; i--) open[i].Handle.Dispose();
+            }
+        }
+
+        // Uma pasta que está sendo esvaziada: presa pelo handle, com os nomes de dentro que ainda faltam.
+        sealed class OpenFolder
+        {
+            public SafeFileHandle Parent;   // a pasta onde ela está; de quem chamou ou do nível de cima, que fecha depois
+            public SafeFileHandle Handle;
+            public string Name, Path;
+            public uint Attrs;
+            public List<string> Names;
+            public int Next;
+        }
+
+        // Arquivo ou link: sai na hora, e devolve null. Pasta comum: devolve-a aberta e presa, para quem chamou esvaziar
+        // e remover. null também para o que já tinha sumido.
+        static OpenFolder Enter(SafeFileHandle dir, string name, string path, Action<string> deleted)
         {
             int error;
             uint attrs, tag;
@@ -140,7 +186,7 @@ namespace PathGrid.Core
                 {
                     if (error == Native.ERROR_SHARING_VIOLATION && IsDir(dir, name)) throw InUse(path);
                     OpenFailed(error, path);
-                    return;
+                    return null;
                 }
                 ReadAttrs(h, path, out attrs, out tag);
                 if (!Walkable(attrs, tag))
@@ -148,30 +194,31 @@ namespace PathGrid.Core
                     // Arquivo, ou link (junção, link simbólico): sai o próprio item, nunca o alvo.
                     Remove(dir, name, h, attrs, path);
                     if (deleted != null) deleted(path);
-                    return;
+                    return null;
                 }
             }
             // Pasta comum: aberta de novo, agora presa (sem FILE_SHARE_DELETE) e com direito de listar, enquanto o que há
             // nela sai (pausas incluídas). É este handle que diz o que ela é; se virou outra coisa, sai como tal.
-            using (SafeFileHandle h = OpenChild(dir, name, Native.DELETE | Native.FILE_READ_ATTRIBUTES | Native.FILE_LIST_DIRECTORY,
-                ShareHold, true, out error))
+            SafeFileHandle held = OpenChild(dir, name, Native.DELETE | Native.FILE_READ_ATTRIBUTES | Native.FILE_LIST_DIRECTORY,
+                ShareHold, true, out error);
+            if (held == null)
             {
-                if (h == null)
-                {
-                    if (error == Native.ERROR_SHARING_VIOLATION) throw InUse(path);
-                    OpenFailed(error, path);
-                    return;
-                }
-                ReadAttrs(h, path, out attrs, out tag);
-                if (Walkable(attrs, tag))
-                    foreach (string child in Names(h, path))
-                    {
-                        if (checkpoint != null) checkpoint();   // pausa e cancelamento entre um item e outro
-                        DeleteChild(h, child, PathUtil.Combine(path, child), checkpoint, deleted);
-                    }
-                RemoveEmptied(dir, name, h, attrs, path);
+                if (error == Native.ERROR_SHARING_VIOLATION) throw InUse(path);
+                OpenFailed(error, path);
+                return null;
             }
-            if (deleted != null) deleted(path);   // sai quando o último handle fecha
+            try
+            {
+                ReadAttrs(held, path, out attrs, out tag);
+                var f = new OpenFolder { Parent = dir, Handle = held, Name = name, Path = path, Attrs = attrs };
+                f.Names = Walkable(attrs, tag) ? Names(held, path) : new List<string>();
+                return f;
+            }
+            catch
+            {
+                held.Dispose();
+                throw;
+            }
         }
 
         // A pasta que acabou de ser esvaziada. Um filho que outro programa ainda tem aberto (o antivírus lendo o arquivo

@@ -58,7 +58,7 @@ namespace PathGrid.Core
             if (bad) throw new ArgumentException("Nome inválido.");
         }
 
-        static bool IsDeviceName(string name)
+        internal static bool IsDeviceName(string name)
         {
             int dot = name.IndexOf('.');
             string stem = (dot < 0 ? name : name.Substring(0, dot)).TrimEnd(' ').ToUpperInvariant();

@@ -29,6 +29,13 @@ namespace PathGrid.Core
         public VerifyException() : base("A cópia não confere com a origem.") { }
     }
 
+    // O arquivo do destino mudou entre a decisão de substituir e a troca de nome: nada foi substituído.
+    public sealed class DestinationChangedException : IOException
+    {
+        public DestinationChangedException(string destPath)
+            : base("O arquivo do destino mudou durante a cópia e não foi substituído. (" + destPath + ")") { }
+    }
+
     public static class Transfer
     {
         // Copia um arquivo e registra no diário (Created ou Replaced). Devolve os bytes copiados.
@@ -36,11 +43,15 @@ namespace PathGrid.Core
         // sem temporário e sem entrada no diário; onBytes e journal podem ser null. readAhead: a origem é SSD e aguenta
         // vários pedidos de leitura ao mesmo tempo (ver ILocation.OpenRead). onTemp (pode ser null): o temporário, e se ele
         // ficou no disco porque nem o Abort conseguiu apagá-lo (dispositivo que sumiu); false quando saiu ou virou o final.
+        // seen (pode ser null): o arquivo que estava no destino quando se decidiu substituir. Se na hora da troca o que
+        // está lá já é outro (outra janela ou outro programa gravou no meio), nada é substituído: DestinationChangedException.
         public static long CopyFile(ILocation src, Item item, ILocation dst, string destPath, bool replaceExisting, bool verify, bool durable,
                                     PauseGate gate, CancellationToken ct, Action<int> onBytes, Journal journal, bool readAhead = false,
                                      Action<string, bool> onTemp = null, Action<string, string, string> onWriting = null,
-                                     Action<string> onSourceId = null)
+                                     Action<string> onSourceId = null, Item seen = null)
         {
+            // Num aparelho o arquivo só passa a existir com o Commit: não há temporário para a conferência reler.
+            if (verify && !DeviceRules.CanVerify(destPath)) verify = false;
             Checkpoint(gate, ct);
             IReader reader = null;
             IWriter writer = null;
@@ -84,7 +95,7 @@ namespace PathGrid.Core
                 // Último ponto em que cancelar ainda deixa o destino intocado: daqui em diante a cópia vai até o fim.
                 ct.ThrowIfCancellationRequested();
                 string token;
-                JournalKind kind = GiveFinalName(dst, writer, item, destPath, replaceExisting, journal, out token);
+                JournalKind kind = GiveFinalName(dst, writer, item, destPath, replaceExisting, seen, journal, out token);
                 committed = true;
                 if (onTemp != null)
                     try { onTemp(writer.TempPath, false); }
@@ -278,11 +289,15 @@ namespace PathGrid.Core
         }
 
         // Dá o nome final ao temporário, já completo (e conferido). Só aqui o arquivo que existia no destino é tocado.
-        static JournalKind GiveFinalName(ILocation dst, IWriter writer, Item item, string destPath, bool replaceExisting, Journal journal,
-                                         out string token)
+        static JournalKind GiveFinalName(ILocation dst, IWriter writer, Item item, string destPath, bool replaceExisting, Item seen,
+                                         Journal journal, out string token)
         {
             token = null;
             Item old = replaceExisting ? dst.Stat(destPath) : null;
+            // Substituir vale para o arquivo que foi visto na decisão. A cópia pode ter levado minutos: se outro gravou o
+            // mesmo destino nesse meio-tempo, trocar agora apagaria o arquivo dele sem ninguém ter visto.
+            if (old != null && !old.IsDir && seen != null && (old.Size != seen.Size || old.ModifiedUtc != seen.ModifiedUtc))
+                throw new DestinationChangedException(destPath);
             if (old == null || old.IsDir)
             {
                 // Nada a substituir. Se houver algo no destino (não era para substituir, é uma pasta ou apareceu agora),

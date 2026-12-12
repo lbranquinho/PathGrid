@@ -10,7 +10,7 @@ namespace PathGrid.UI
 {
     // Os comandos de arquivo das teclas e da barra. Chamados na thread da interface; o que toca o disco ou o shell roda em
     // outra thread e volta com BeginInvoke. A lógica que dá para testar fica em Core (CommandRules, OpTracker, SerialWork).
-    public static class Commands
+    public static partial class Commands
     {
         const string TextNoBinTitle = "Excluir definitivamente";
         const string TextUndoNoBin = "Este local não tem Lixeira. Apagar de vez o que foi copiado?";
@@ -62,6 +62,7 @@ namespace PathGrid.UI
             _favoritesUnread = !Settings.Recover();
             CopyQueue.Instance.Changed += OnQueueChanged;
             UndoStack.Instance.Settled += OnUndoSettled;
+            AttachCompare(f);
         }
 
         // "Usar como padrão" das opções de cópia: vale já nos próximos comandos e é gravado fora da thread da interface.
@@ -78,6 +79,7 @@ namespace PathGrid.UI
             if (_form != f) return;
             CopyQueue.Instance.Changed -= OnQueueChanged;
             UndoStack.Instance.Settled -= OnUndoSettled;
+            DetachCompare();
             _form = null;
         }
 
@@ -109,6 +111,10 @@ namespace PathGrid.UI
                 IList<Item> sel = src.Selection;
                 UiTrace.End();
                 string why = CommandRules.CheckTransfer(src.CurrentPath, sel.Count, dst.CurrentPath, dst.Navigating);
+                if (why == null && dst.InSearch) why = SearchRules.TextOtherIsResults;
+                if (why == null) why = SameNamesInResults(src, sel);
+                if (why != null) { Say(f, why); return; }
+                why = DeviceRules.CheckTransfer(kind == JobKind.Move, src.CurrentPath, dst.CurrentPath);
                 if (why != null) { Say(f, why); return; }
                 // os padrões entram antes do diálogo de opções: o que se escolher nele vale
                 UiTrace.Begin("JobSpec (" + sel.Count + " itens)");
@@ -131,7 +137,14 @@ namespace PathGrid.UI
             Action go = delegate
             {
                 Job job = null;
-                if (!RefusedWhileClosing(f) && (!withOptions || Dialogs.CopyOptions(f, spec))) job = Start(f, spec);
+                if (!RefusedWhileClosing(f) && (!withOptions || Dialogs.CopyOptions(f, spec)))
+                {
+                    // gravando num aparelho não há temporário para reler: a conferência sai, e isso é dito
+                    bool unverified = spec.Verify && !DeviceRules.CanVerify(spec.DestDir);
+                    if (unverified) spec.Verify = false;
+                    job = Start(f, spec);
+                    if (job != null && unverified) Say(f, DeviceRules.TextNoVerify);
+                }
                 if (started != null) started(job != null);
             };
             if (!CommandRules.NeedsRecycleCheck(spec.Policy)) { go(); return; }
@@ -173,6 +186,8 @@ namespace PathGrid.UI
             Pane p = f.Active;
             IList<Item> sel = p.Selection;
             string why = CommandRules.CheckSelection(p.CurrentPath, sel.Count);
+            if (why == null) why = DeviceRules.CheckClipboard(p.CurrentPath);
+            if (why == null) why = SameNamesInResults(p, sel);
             if (why != null) { Say(f, why); return; }
             List<string> paths = Paths(sel);
             _pending++;
@@ -216,10 +231,11 @@ namespace PathGrid.UI
             if (RenameInProgress(f)) return;
             if (Checking.Contains("paste")) return;   // Ctrl+V repetido enquanto o colar anterior não terminou
             Pane p = f.Active;
+            if (dir == null && RefusedInResults(f, p)) return;   // os resultados da busca não são uma pasta
             if (dir == null) dir = p.CurrentPath;
             string why = CommandRules.CheckPaste(dir, p.Navigating);
             if (why != null) { Say(f, why); return; }
-            ILocation loc = p.Provider;
+            ILocation loc = DeviceRules.LocationOf(dir);
             _pending++;
             Checking.Add("paste");
             Clip.Post(delegate(StaQueue.Ticket t)
@@ -252,9 +268,11 @@ namespace PathGrid.UI
                 EndPaste(f, null);   // recorte na pasta onde já está: nada a mover, a área fica como estava
                 return;
             }
+            string refused = DeviceRules.CheckTransfer(cut, paths[0], dir);
+            if (refused != null) { EndPaste(f, refused); return; }
             var spec = new JobSpec
             {
-                Kind = cut ? JobKind.Move : JobKind.Copy, Source = loc, Dest = loc, SourcePaths = new List<string>(paths),
+                Kind = cut ? JobKind.Move : JobKind.Copy, Source = DeviceRules.LocationOf(paths[0]), Dest = loc, SourcePaths = new List<string>(paths),
                 DestDir = dir, Policy = _conflictDefault, Verify = _verifyDefault
             };
             Launch(f, "paste-dest", spec, false, delegate(bool started)
@@ -307,9 +325,13 @@ namespace PathGrid.UI
             if (paths == null || paths.Count == 0 || string.IsNullOrEmpty(targetDir)) return;
             if (RenameInProgress(f)) return;
             if (CommandRules.DropIsNoOp(move, paths, targetDir)) return;
+            string repeated = RepeatedDropName(paths);
+            if (repeated != null) { Say(f, SearchRules.TextSameNames(repeated)); return; }
+            string refused = DeviceRules.CheckTransfer(move, paths[0], targetDir);
+            if (refused != null) { Say(f, refused); return; }
             var spec = new JobSpec
             {
-                Kind = move ? JobKind.Move : JobKind.Copy, Source = target.Provider, Dest = target.Provider,
+                Kind = move ? JobKind.Move : JobKind.Copy, Source = DeviceRules.LocationOf(paths[0]), Dest = DeviceRules.LocationOf(targetDir),
                 SourcePaths = new List<string>(paths), DestDir = targetDir, Policy = _conflictDefault, Verify = _verifyDefault
             };
             // cada soltura tem o seu nome: uma segunda não espera nem some por causa da primeira
@@ -375,7 +397,14 @@ namespace PathGrid.UI
                 Log.JobDone(j);
             }
             finally { Ops.Settled(j); }
+            // um painel com resultados de busca não se relê sozinho: o que a operação tirou do lugar sai da lista
+            Post(f, delegate
+            {
+                if (f.IsDisposed) return;
+                foreach (Pane pane in f.AllPanes()) pane.SearchPrune();   // as abas de trás também
+            });
             if (followUp) return;
+            ExtractCancelled(f, j);
             bool instant;
             try { instant = InstantOps.IsInstant(j.Spec); }
             catch (Exception) { instant = false; }
@@ -429,8 +458,158 @@ namespace PathGrid.UI
         {
             List<RunningOp> quick;
             lock (Quick) quick = new List<RunningOp>(Quick);
+            quick.AddRange(ElevatedRetry.RunningOps());
             return CloseRules.Inventory(CopyQueue.Instance, _undoRunning ? (_undoTitle ?? "") : null, quick, Ends.Pending,
                 UndoStack.Instance.Settling);
+        }
+
+        // ------------------------------------------------------------ repetir como administrador
+
+        // Quem inicia a cópia elevada. O condutor de teste troca por um que recusa, ou que roda sem elevar.
+        internal static ElevatedRetry.Launcher ElevatedLauncher = ElevatedRetry.LaunchElevated;
+
+        // Os erros de acesso negado do trabalho, refeitos por uma cópia elevada deste executável. Volta na hora: null
+        // quando começou, ou o motivo de não começar. done recebe, na thread da interface, o que dizer ao dono; a mensagem
+        // também vai para a linha de estado, porque a janela de detalhes pode já ter fechado.
+        internal static string RetryAsAdmin(Job job, Action<string> done)
+        {
+            MainForm f = _form;
+            if (f == null || Closing) return MainForm.TextClosing;
+            if (!ElevatedRetry.TryBegin(job)) return ElevatedRetry.TextBusy;
+            string exe = Application.ExecutablePath;
+            ElevatedRetry.Launcher launch = ElevatedLauncher;
+            _pending++;
+            Starter.Shared.Run(delegate
+            {
+                string said = ElevatedRetry.Run(job, exe, Path.GetTempPath(), launch);
+                Post(f, delegate
+                {
+                    _pending--;
+                    Say(f, said);
+                    if (done != null) done(said);
+                });
+            });
+            return null;
+        }
+
+        // ------------------------------------------------------------ ZIP
+
+        // "Compactar para arquivo ZIP": a seleção do painel ativo vira um ZIP na mesma pasta ("nome (2).zip" se o nome já
+        // existe; consultar isso toca o disco). O trabalho vai para a fila como os outros.
+        public static void Compress(MainForm f)
+        {
+            if (RenameInProgress(f) || RefusedWhileClosing(f)) return;
+            if (Checking.Contains("zip")) return;   // o mesmo comando ainda consulta a pasta
+            Pane p = f.Active;
+            if (RefusedInResults(f, p)) return;
+            IList<Item> sel = p.Selection;
+            string why = CommandRules.CheckSelection(p.CurrentPath, sel.Count);
+            if (why == null && DevicePath.Is(p.CurrentPath)) why = ZipRules.TextNotOnDevice;
+            if (why != null) { Say(f, why); return; }
+            string folder = p.CurrentPath;
+            ILocation loc = p.Provider;
+            List<string> paths = Paths(sel);
+            string wanted = ZipRules.ArchiveName(sel[0].Name ?? PathUtil.Name(sel[0].Path), sel[0].IsDir, sel.Count, folder);
+            _pending++;
+            Checking.Add("zip");
+            Starter.Shared.Run(delegate
+            {
+                string name = wanted, error = null;
+                try { name = PathUtil.KeepBothName(wanted, delegate(string n) { return loc.Stat(PathUtil.Combine(folder, n)) != null; }); }
+                catch (Exception ex) { error = ZipRules.TextCannotCheckFolder + ex.Message; }
+                Post(f, delegate
+                {
+                    _pending--;
+                    Checking.Remove("zip");
+                    if (error != null) { Say(f, error); return; }
+                    Start(f, new JobSpec
+                    {
+                        Kind = JobKind.Copy, Source = loc, Dest = loc, SourcePaths = paths, DestDir = folder,
+                        ZipName = name, Verb = ZipRules.VerbCompress
+                    });
+                });
+            });
+        }
+
+        static int _unzips;
+
+        // "Extrair aqui" e "Extrair para pasta": cada .zip selecionado é aberto e conferido fora da thread da interface
+        // (ZipLocation.Open recusa o que não é seguro extrair) e vira uma cópia de dentro dele para a pasta aberta, ou
+        // para uma pasta com o nome dele. Os conflitos seguem a regra das cópias.
+        public static void Extract(MainForm f, bool toFolder)
+        {
+            if (RenameInProgress(f) || RefusedWhileClosing(f)) return;
+            if (Checking.Contains("unzip")) return;   // o mesmo comando ainda abre os ZIPs
+            Pane p = f.Active;
+            if (RefusedInResults(f, p)) return;
+            IList<Item> sel = p.Selection;
+            string why = CommandRules.CheckSelection(p.CurrentPath, sel.Count);
+            if (why == null && DevicePath.Is(p.CurrentPath)) why = ZipRules.TextNotOnDevice;
+            if (why == null && !ZipRules.IsZipSelection(sel)) why = ZipRules.TextPickZip;
+            if (why != null) { Say(f, why); return; }
+            string folder = p.CurrentPath;
+            ILocation loc = p.Provider;
+            List<string> zips = Paths(sel);
+            _pending++;
+            Checking.Add("unzip");
+            Starter.Shared.Run(delegate
+            {
+                var opened = new List<ZipLocation>();
+                var refused = new List<string>();
+                foreach (string zip in zips)
+                {
+                    string said = null;
+                    try
+                    {
+                        ZipLocation z = ZipLocation.Open(zip);
+                        if (z.TopLevel.Count == 0) said = ZipRules.TextEmpty;
+                        else opened.Add(z);
+                    }
+                    catch (ZipRefusedException ex) { said = ex.Message; }
+                    catch (Exception ex)
+                    {
+                        Log.Error("ZIP", ex);
+                        said = ZipRules.TextCannotOpen + ex.Message;
+                    }
+                    if (said != null) refused.Add(zips.Count > 1 ? PathUtil.Name(zip) + ": " + said : said);
+                }
+                Post(f, delegate
+                {
+                    _pending--;
+                    Checking.Remove("unzip");
+                    foreach (ZipLocation z in opened)
+                    {
+                        string name = PathUtil.Name(z.ZipPath);
+                        var spec = new JobSpec
+                        {
+                            Kind = JobKind.Copy, Source = z, Dest = loc, SourcePaths = z.TopLevel,
+                            DestDir = toFolder ? PathUtil.Combine(folder, ZipRules.FolderName(name)) : folder,
+                            Policy = _conflictDefault, Verify = _verifyDefault, Label = name, Verb = ZipRules.VerbExtract
+                        };
+                        Launch(f, "unzip" + (++_unzips), spec, false, null);
+                    }
+                    // depois dos trabalhos: as recusas, todas, são o que fica na linha de estado
+                    if (refused.Count > 0) Say(f, ZipRules.JoinRefusals(refused));
+                });
+            });
+        }
+
+        // Em Ends, fora da thread da interface. Uma extração cancelada com algo já no disco: o dono escolhe se fica.
+        // "Remover" é o desfazer do diário dela (o que entrou sai; o que foi substituído volta), e só vale enquanto ele
+        // é o do topo da pilha.
+        static void ExtractCancelled(MainForm f, Job j)
+        {
+            if (!(j.Spec.Source is ZipLocation) || j.Snapshot().State != JobState.Cancelled) return;
+            int files, dirs;
+            ZipRules.CountExtracted(j.Journal.CopyAfterPasses(), out files, out dirs);   // espera a passada parar de escrever
+            if (files + dirs == 0) return;
+            Post(f, delegate
+            {
+                if (f.IsDisposed || f.ClosingForCopies) return;
+                if (!Dialogs.Confirm(f, ZipRules.TextExtractCancelledTitle, ZipRules.KeepQuestion(files, dirs), ZipRules.TextRemove, ZipRules.TextKeep)) return;
+                if (!ReferenceEquals(UndoStack.Instance.Peek(), j.Journal)) { Say(f, ZipRules.TextRemoveLater); return; }
+                Undo(f);
+            });
         }
 
         // ------------------------------------------------------------ excluir
@@ -442,6 +621,7 @@ namespace PathGrid.UI
             Pane p = f.Active;
             IList<Item> sel = p.Selection;
             string why = CommandRules.CheckSelection(p.CurrentPath, sel.Count);
+            if (why == null) why = DeviceRules.CheckDelete(p.CurrentPath);
             if (why != null) { Say(f, why); return; }
             List<string> paths = Paths(sel);
             var names = new List<string>();
@@ -524,11 +704,15 @@ namespace PathGrid.UI
 
         // ------------------------------------------------------------ renomear e nova pasta
 
+        // F2: com um item, edita o nome na própria linha; com vários selecionados, abre o diálogo de renomear em lote.
         public static void Rename(MainForm f)
         {
             if (RenameInProgress(f) || RefusedWhileClosing(f)) return;
             Pane p = f.Active;
             if (p.CurrentPath.Length == 0) { Say(f, CommandRules.TextNotInComputer); return; }
+            if (RefusedInResults(f, p)) return;
+            IList<Item> sel = p.Selection;
+            if (sel.Count > 1) { RenameMany(f, p, sel); return; }
             Item it = p.List.FocusedItemOrNull;
             if (it == null) { Say(f, CommandRules.TextPickItems); return; }
             EditName(f, p, it.Path);
@@ -596,11 +780,84 @@ namespace PathGrid.UI
             });
         }
 
+        // Renomear em lote: o diálogo devolve os pares e eles são aplicados de uma vez, fora da thread da interface, com
+        // um diário só (um Ctrl+Z volta tudo). Se parar no meio, o que já foi feito volta e a linha de estado explica.
+        static void RenameMany(MainForm f, Pane p, IList<Item> sel)
+        {
+            string folder = p.CurrentPath;
+            foreach (Item it in sel)
+                if (!SameFolder(PathUtil.Parent(it.Path), folder)) { Say(f, BatchRename.TextNeedFolder); return; }
+            var others = new List<string>(p.List.Model.Count);
+            for (int i = 0; i < p.List.Model.Count; i++) others.Add(p.List.Model[i].Name);
+            List<KeyValuePair<string, string>> pairs = Dialogs.BatchRename(f, sel, others);
+            if (!p.List.Focused) p.List.Focus();
+            if (pairs == null || pairs.Count == 0) return;
+            RenamePairs(f, p, folder, pairs, null);
+        }
+
+        // done recebe null quando deu certo, ou a mensagem (já mostrada na barra de estado).
+        internal static void RenamePairs(MainForm f, Pane p, string folder, List<KeyValuePair<string, string>> pairs, Action<string> done)
+        {
+            if (f.ClosingForCopies)
+            {
+                Say(f, MainForm.TextClosing);
+                if (done != null) done(MainForm.TextClosing);
+                return;
+            }
+            _pending++;
+            ILocation loc = p.Provider;
+            var op = new object();
+            Ops.Begin(op);
+            RunningOp quick = CloseRules.RenameOp(Format.Count(pairs.Count) + " itens");
+            lock (Quick) Quick.Add(quick);
+            Starter.Shared.Run(delegate
+            {
+                string error = null;
+                Journal journal = null;
+                try { journal = BatchRename.Apply(loc, folder, pairs); }
+                catch (BatchRenameException ex)
+                {
+                    error = ex.Message;
+                    journal = ex.Left;   // o que não voltou ao nome anterior: o desfazer tenta depois
+                }
+                catch (ArgumentException ex) { error = ex.Message; }
+                catch (IOException ex) { error = ex.Message; }
+                catch (UnauthorizedAccessException ex) { error = ex.Message; }
+                catch (Exception ex)
+                {
+                    Log.Error("Renomear em lote", ex);
+                    error = "Não foi possível renomear: " + ex.Message;
+                }
+                finally { lock (Quick) Quick.Remove(quick); }
+                if (journal != null && journal.Count > 0)
+                    Ends.Post(delegate
+                    {
+                        try { UndoStack.Instance.Push(journal); }
+                        finally { Ops.End(op); }
+                    });
+                else Ops.End(op);
+                Post(f, delegate
+                {
+                    _pending--;
+                    Say(f, error ?? BatchRename.DoneText(pairs.Count));
+                    if (done != null) done(error);
+                    if (!SameFolder(p.CurrentPath, folder)) return;
+                    // os renomeados continuam selecionados, agora pelo nome novo
+                    var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (error == null)
+                        foreach (KeyValuePair<string, string> pair in pairs) names.Add(pair.Value);
+                    p.ReloadSelect(null, error != null ? null : (Action)delegate { p.List.SelectNames(names); });
+                });
+            });
+        }
+
         public static void NewFolder(MainForm f)
         {
             if (RenameInProgress(f) || RefusedWhileClosing(f)) return;
             Pane p = f.Active;
+            if (RefusedInResults(f, p)) return;
             string why = CommandRules.CheckNewFolder(p.CurrentPath);
+            if (why == null) why = DeviceRules.CheckNewFolder(p.CurrentPath);
             if (why != null) { Say(f, why); return; }
             CreateFolder(f, p, "Nova pasta", true, null);
         }
@@ -663,6 +920,8 @@ namespace PathGrid.UI
             Pane p = f.Active;
             if (p.CurrentPath.Length == 0 || item.IsDir) { p.Navigate(item.Path); return; }
             if (RefusedWhileClosing(f)) return;   // o programa do arquivo abriria com a janela saindo
+            string refused = DeviceRules.CheckOpenFile(item.Path);
+            if (refused != null) { Say(f, refused); return; }
             string path = item.Path, name = item.Name ?? PathUtil.Name(item.Path);
             if (CommandRules.TooLongToOpen(path)) { Say(f, CommandRules.TextTooLong(name)); return; }
             ILocation loc = p.Provider;
@@ -695,6 +954,8 @@ namespace PathGrid.UI
             Item it = p.List.FocusedItemOrNull;
             if (it == null) { Say(f, CommandRules.TextPickItems); return; }
             string path = it.Path, name = it.Name ?? PathUtil.Name(it.Path);
+            string refused = DeviceRules.CheckProperties(path);
+            if (refused != null) { Say(f, refused); return; }
             if (CommandRules.TooLongToOpen(path)) { Say(f, CommandRules.TextTooLong(name)); return; }
             OnSta(delegate
             {
@@ -710,6 +971,13 @@ namespace PathGrid.UI
                     Say(f, CommandRules.PropertiesFailed(name, ex.Message));
                 }
             });
+        }
+
+        // Adianta a carga das extensões do menu do Windows (ver ShellMenu.Warm), com um item qualquer do disco.
+        internal static void WarmShellMenu(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            OnSta(delegate { ShellMenu.Warm(path); });
         }
 
         // O shell espera uma thread STA. Uma por pedido (a janela de propriedades trata mensagens até fechar), iniciada
@@ -730,6 +998,8 @@ namespace PathGrid.UI
         // ------------------------------------------------------------ favoritos
 
         // A lista em memória (lida uma vez ao abrir), na ordem em que foram acrescentados.
+        public static event Action FavoritesChanged;   // na thread da interface, depois de adicionar ou remover
+
         public static IList<string> Favorites { get { return _favorites.AsReadOnly(); } }
 
         // Ctrl+D: a pasta do painel ativo vai para o fim dos favoritos. Este Computador aparece com ela depois de relido.
@@ -772,6 +1042,54 @@ namespace PathGrid.UI
         {
             _favorites = list;
             SettingsWriter.SetList("favorites", list);
+            Action changed = FavoritesChanged;
+            if (changed != null) changed();
+        }
+
+        // ------------------------------------------------------------ busca
+
+        // Ctrl+F e o menu Mais: abre a caixa da busca do painel ativo.
+        public static void Search(MainForm f)
+        {
+            if (RenameInProgress(f)) return;
+            f.Active.BeginSearch();
+        }
+
+        // Ctrl+Enter e o menu Mais, nos resultados da busca: vai para a pasta do item, com ele selecionado.
+        public static void ShowInFolder(MainForm f)
+        {
+            if (RenameInProgress(f)) return;
+            Pane p = f.Active;
+            if (!p.InSearch) { Say(f, SearchRules.TextPickOne); return; }
+            p.ShowInFolder();
+        }
+
+        // O que precisa de uma pasta só (colar, nova pasta, renomear, compactar) não vale na lista de resultados.
+        static bool RefusedInResults(MainForm f, Pane p)
+        {
+            if (!p.InSearch) return false;
+            Say(f, SearchRules.TextNotInResults);
+            return true;
+        }
+
+        // Copiar ou mover resultados de pastas diferentes com o mesmo nome para uma pasta só: recusado, com o nome.
+        static string SameNamesInResults(Pane src, IList<Item> sel)
+        {
+            if (!src.InSearch) return null;
+            string name = SearchRules.RepeatedName(sel);
+            return name == null ? null : SearchRules.TextSameNames(name);
+        }
+
+        // O mesmo para o que é solto num painel (arrastado dos resultados, ou de outro programa).
+        static string RepeatedDropName(IList<string> paths)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in paths)
+            {
+                string name = PathUtil.Name(path ?? "");
+                if (!string.IsNullOrEmpty(name) && !seen.Add(name)) return name;
+            }
+            return null;
         }
 
         // ------------------------------------------------------------ apoio

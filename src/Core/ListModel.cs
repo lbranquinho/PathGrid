@@ -80,7 +80,8 @@ namespace PathGrid.Core
         public int Total { get { return _master.Length; } }
         public Item this[int index] { get { return _view[index].Item; } }
 
-        public static Prepared Prepare(IList<Item> chunk, SortKey key, bool ascending, bool keepOrder)
+        // folderAsType: resultados de busca. A coluna "Tipo" vira "Pasta" e a chave Type ordena pela pasta do item.
+        public static Prepared Prepare(IList<Item> chunk, SortKey key, bool ascending, bool keepOrder, bool folderAsType = false)
         {
             var list = new List<Entry>(chunk == null ? 0 : chunk.Count);
             var exts = new Dictionary<string, string>(StringComparer.Ordinal);   // uma cópia de cada extensão no bloco
@@ -90,7 +91,12 @@ namespace PathGrid.Core
                     Item it = chunk[i];
                     if (it == null) continue;
                     string name = it.Name ?? "", ext = "";
-                    if (!it.IsDir)
+                    if (folderAsType)
+                    {
+                        string dir = it.Dir ?? PathUtil.Parent(it.Path ?? "");
+                        if (!exts.TryGetValue(dir, out ext)) exts[dir] = ext = Fold(dir);   // uma chave por pasta no bloco
+                    }
+                    else if (!it.IsDir)
                     {
                         string stem, dotted;
                         PathUtil.SplitExt(name, out stem, out dotted);
@@ -166,6 +172,15 @@ namespace PathGrid.Core
             Stamp();
             Rebuild();
             return true;
+        }
+
+        // Todos os itens da pasta, com os ocultos e os que o filtro esconde (comparar pastas confere o que mudou).
+        public Item[] AllItems()
+        {
+            Entry[] all = _master;
+            var items = new Item[all.Length];
+            for (int i = 0; i < all.Length; i++) items[i] = all[i].Item;
+            return items;
         }
 
         public int IndexOf(string name)
@@ -298,7 +313,7 @@ namespace PathGrid.Core
                 case SortKey.Name: c = NameCompare(a, b); break;
                 case SortKey.Size: c = a.Item.Size.CompareTo(b.Item.Size); break;
                 case SortKey.Modified: c = a.Item.ModifiedUtc.CompareTo(b.Item.ModifiedUtc); break;
-                case SortKey.Type: c = string.Compare(a.Ext, b.Ext, StringComparison.Ordinal); break;
+                case SortKey.Type: c = Natural(a.Ext, b.Ext); break;   // extensão, ou a pasta nos resultados de busca (p2 antes de p10)
             }
             if (!ascending) c = -c;
             if (c != 0 || key == SortKey.Name) return c;
@@ -342,7 +357,7 @@ namespace PathGrid.Core
             return (x.Length - i).CompareTo(y.Length - j);
         }
 
-        static string Fold(string s)
+        internal static string Fold(string s)
         {
             try
             {

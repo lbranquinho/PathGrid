@@ -19,6 +19,10 @@ namespace PathGrid.Core
         public double Progress;     // 0..1; -1 sem barra
         public string Info;         // 2ª linha; "" vazia
         public bool InfoWarn;       // Info em P.Warn
+        // Para a linha com barra, que mostra os números em destaque: os pedaços de Info em separado. Speed e Eta só
+        // rodando (null sem valor); Size é "4,2 GB de 9,8 GB" (null sem total em bytes); Rest é Info sem Speed e Eta.
+        // Size fica fora de Key: anda junto com a barra e a velocidade, que já estão lá.
+        public string Speed, Eta, Size, Rest;
         public bool Pending;        // terminou com conflitos ou erros: Detalhes destacado
         public RowButtons Buttons;
         public string Key;          // muda quando o desenho da linha muda
@@ -31,6 +35,13 @@ namespace PathGrid.Core
 
         // first/last: a posição na lista da fila (o primeiro não sobe, o último não desce).
         public static QueueRow Row(JobKind kind, string title, JobProgress p, string blockedOn, bool first, bool last)
+        {
+            return Row(kind, null, title, p, blockedOn, first, last);
+        }
+
+        // verb: o verbo do trabalho (JobSpec.Verb), quando ele tem um: compactar e extrair são cópias com outro nome.
+        // null ou um verbo que a fila não conhece: o texto sai do tipo do trabalho.
+        public static QueueRow Row(JobKind kind, string verb, string title, JobProgress p, string blockedOn, bool first, bool last)
         {
             var r = new QueueRow { State = p.State, Title = title ?? "", Progress = -1, Info = "" };
             bool ended = p.State == JobState.Finished || p.State == JobState.Cancelled;
@@ -49,21 +60,21 @@ namespace PathGrid.Core
                 {
                     // interrompido: velocidade e tempo não dizem nada; só o que ficou feito e o que ficou pendente
                     r.Compact = true;
-                    var parts = new List<string> { kind == JobKind.Delete && p.Purged > 0 ? PurgedText(p.Purged, p.Incomplete) : DoneText(kind, p) };
+                    var parts = new List<string> { kind == JobKind.Delete && p.Purged > 0 ? PurgedText(p.Purged, p.Incomplete) : DoneText(kind, verb, p) };
                     AddCounters(parts, p.Identical, p.Conflicts, p.Errors);
                     r.Head = "Cancelado: " + string.Join(Sep, parts);
                 }
                 else if (r.Pending)
                 {
                     r.Head = PendingHead(p.Conflicts, p.Errors);
-                    r.Info = Summary(kind, p);
+                    r.Info = Summary(kind, verb, p);
                     // excluir de vez que falhou no meio de uma pasta: o que já saiu de vez e qual ficou incompleta
                     if (kind == JobKind.Delete && p.Incomplete != null) r.Info = PurgedText(p.Purged, p.Incomplete) + Sep + r.Info;
                 }
                 else
                 {
                     r.Compact = true;
-                    r.Head = "Concluído: " + Summary(kind, p);
+                    r.Head = "Concluído: " + Summary(kind, verb, p);
                 }
                 if (p.TempsLeft.Count > 0)
                 {
@@ -76,11 +87,13 @@ namespace PathGrid.Core
                 return r;
             }
 
-            r.Head = kind == JobKind.Delete ? "Excluindo" : kind == JobKind.Move ? "Movendo" : "Copiando";
+            r.Head = DoingText(kind, verb);
             r.Progress = p.BytesTotal > 0 ? Fraction(p.BytesDone, p.BytesTotal) : p.FilesTotal > 0 ? Fraction(p.FilesDone, p.FilesTotal) : 0;
             if (p.FilesTotal > 0) r.Count = Format.Count(p.FilesDone) + " de " + (p.Counting ? "~" : "") + Format.Count(p.FilesTotal);
+            if (p.BytesTotal > 0) r.Size = Format.Size(p.BytesDone) + " de " + (p.Counting ? "~" : "") + Format.Size(p.BytesTotal);
 
             var info = new List<string>();
+            var rest = new List<string>();
             switch (p.State)
             {
                 case JobState.Running:
@@ -88,10 +101,14 @@ namespace PathGrid.Core
                     if (!string.IsNullOrEmpty(p.Warning))
                     {
                         info.Add(p.Warning);
+                        rest.Add(p.Warning);
                         r.InfoWarn = true;
                     }
                     string speed = SpeedLine(p);
                     if (speed != "") info.Add(speed);
+                    if (SpeedShown(p)) r.Speed = Format.Speed(p.SpeedNow);
+                    if (EtaShown(p)) r.Eta = Format.Eta(p.EtaSeconds);
+                    if (p.Counting) rest.Add("(ajustando)");
                     r.Buttons = RowButtons.Pause | RowButtons.Cancel;
                     break;
                 case JobState.Queued:
@@ -116,9 +133,19 @@ namespace PathGrid.Core
             }
             AddCounters(info, p.Identical, p.Conflicts, p.Errors);
             r.Info = string.Join(Sep, info);
+            if (p.State == JobState.Running)
+            {
+                AddCounters(rest, p.Identical, p.Conflicts, p.Errors);
+                r.Rest = string.Join(Sep, rest);
+            }
+            else r.Rest = r.Info;
             r.Key = MakeKey(r);
             return r;
         }
+
+        static bool SpeedShown(JobProgress p) { return p.SpeedNow > 0 && !double.IsInfinity(p.SpeedNow); }
+        // infinito, NaN ou absurdo (velocidade quase zero): melhor nenhum tempo do que um errado
+        static bool EtaShown(JobProgress p) { return p.EtaSeconds >= 0 && p.EtaSeconds <= Tuning.QueueEtaMaxSeconds; }
 
         public const string TextStopping = "Cancelando…";
 
@@ -132,9 +159,8 @@ namespace PathGrid.Core
         static string SpeedLine(JobProgress p)
         {
             var parts = new List<string>();
-            if (p.SpeedNow > 0 && !double.IsInfinity(p.SpeedNow)) parts.Add(Format.Speed(p.SpeedNow));
-            // infinito, NaN ou absurdo (velocidade quase zero): melhor nenhum tempo do que um errado
-            if (p.EtaSeconds >= 0 && p.EtaSeconds <= Tuning.QueueEtaMaxSeconds) parts.Add(Format.Eta(p.EtaSeconds));
+            if (SpeedShown(p)) parts.Add(Format.Speed(p.SpeedNow));
+            if (EtaShown(p)) parts.Add(Format.Eta(p.EtaSeconds));
             string s = string.Join(Sep, parts);
             if (p.Counting) s = s == "" ? "(ajustando)" : s + " (ajustando)";
             return s;
@@ -148,9 +174,9 @@ namespace PathGrid.Core
         }
 
         // "1.900 copiados · iguais: 120 · 34 MB/s · 4 min".
-        static string Summary(JobKind kind, JobProgress p)
+        static string Summary(JobKind kind, string verb, JobProgress p)
         {
-            var parts = new List<string> { DoneText(kind, p) };
+            var parts = new List<string> { DoneText(kind, verb, p) };
             if (p.Identical > 0) parts.Add("iguais: " + Format.Count(p.Identical));
             if (p.SpeedAvg > 0 && !double.IsInfinity(p.SpeedAvg)) parts.Add(Format.Speed(p.SpeedAvg));
             if (p.ElapsedSeconds >= 1) parts.Add(Format.Eta(p.ElapsedSeconds).TrimStart('~'));
@@ -175,10 +201,19 @@ namespace PathGrid.Core
             return text + "; " + list + " ficaram incompletas";
         }
 
-        static string DoneText(JobKind kind, JobProgress p)
+        // O que o trabalho está fazendo: "Compactando", "Extraindo"; sem verbo próprio, pelo tipo.
+        static string DoingText(JobKind kind, string verb)
+        {
+            if (verb == ZipRules.VerbCompress) return "Compactando";
+            if (verb == ZipRules.VerbExtract) return "Extraindo";
+            return kind == JobKind.Delete ? "Excluindo" : kind == JobKind.Move ? "Movendo" : "Copiando";
+        }
+
+        static string DoneText(JobKind kind, string verb, JobProgress p)
         {
             long done = Done(kind, p);
-            string word = kind == JobKind.Delete ? "excluído" : kind == JobKind.Move ? "movido" : "copiado";
+            string word = verb == ZipRules.VerbCompress ? "compactado" : verb == ZipRules.VerbExtract ? "extraído"
+                : kind == JobKind.Delete ? "excluído" : kind == JobKind.Move ? "movido" : "copiado";
             return Format.Count(done) + " " + word + (done == 1 ? "" : "s");
         }
 

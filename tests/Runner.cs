@@ -76,6 +76,8 @@ namespace PathGrid.Tests
 
         static int Main(string[] args)
         {
+            // segundo processo do teste de duas janelas gravando o mesmo destino
+            if (args.Length > 0 && args[0] == Cases.TwoWritersArg) return Cases.TwoWritersChild(args);
             var unknown = new List<string>(args);
             foreach (MethodInfo m in typeof(Cases).GetMethods(BindingFlags.Public | BindingFlags.Static))
             {

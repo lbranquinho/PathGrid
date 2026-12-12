@@ -70,6 +70,15 @@ namespace PathGrid.Core
             }
         }
 
+        // Uma cópia independente (duplicar a aba): as mesmas entradas, na mesma posição.
+        public NavHistory Clone()
+        {
+            var h = new NavHistory(_max);
+            foreach (Entry e in _list) h._list.Add(new Entry { Path = e.Path, Focus = e.Focus });
+            h._pos = _pos;
+            return h;
+        }
+
         void Remember(string focus)
         {
             if (_pos >= 0) _list[_pos].Focus = focus;

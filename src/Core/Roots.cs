@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 
 namespace PathGrid.Core
 {
-    public enum RootKind { Fixed, Removable, Network, UserFolder, Favorite }
+    public enum RootKind { Fixed, Removable, Network, UserFolder, Favorite, Device }
 
     public sealed class RootEntry
     {
@@ -42,6 +42,7 @@ namespace PathGrid.Core
                 for (int i = 0; i < favs.Count; i++)
                     list.Add(new RootEntry { Path = favs[i], Label = labels[i], Kind = RootKind.Favorite });
                 AddDrives(list);
+                AddDevices(list);
             }
             catch (Exception ex) { Log.Error("Roots", ex); }
             return list;
@@ -71,6 +72,17 @@ namespace PathGrid.Core
             catch (Exception) { }
             string profile = Environment.GetEnvironmentVariable("USERPROFILE");
             return string.IsNullOrEmpty(profile) ? null : PathUtil.Combine(profile, "Downloads");
+        }
+
+        // Celulares e câmeras ligados por cabo, depois das unidades. Sem resposta do Windows no prazo, ficam de fora.
+        static void AddDevices(List<RootEntry> list)
+        {
+            try
+            {
+                foreach (KeyValuePair<string, DeviceInfo> d in DeviceLocation.Instance.Devices())
+                    list.Add(new RootEntry { Path = DevicePath.Of(d.Key), Label = d.Key, Kind = RootKind.Device });
+            }
+            catch (Exception) { }
         }
 
         // A raiz comum ("Z:\"), sem o prefixo longo: com ele a consulta de unidade de rede se comporta diferente.

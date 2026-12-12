@@ -31,6 +31,10 @@ namespace PathGrid.App
         static int Main(string[] args)
         {
             if (Uninstall.Asked(args)) return Uninstall.Run(args);
+            // A cópia elevada de "Repetir como administrador": sem janela e sem configurações; executa o pedido, grava o
+            // resultado ao lado dele e sai.
+            if (args.Length == 3 && args[0] == ElevatedRetry.Arg)
+                return ElevatedWork.RunFile(args[1], args[2], FsLocation.Instance, FsLocation.Instance) ? 0 : 1;
             if (DefaultMode.Asked(args)) return DefaultMode.Run(args);
 #if DEV
             if (!DevDriver.Parse(args)) return 1;
@@ -50,16 +54,26 @@ namespace PathGrid.App
                 one = null;
             }
 #endif
+            // Sobras de uma cópia interrompida por queda: o que um processo que não existe mais deixou anotado sai agora,
+            // fora da thread da interface. Enable não toca o disco.
+            TempRegistry.Enable(System.IO.Path.Combine(Settings.Dir, "temps"));
+            Starter.Shared.Run(delegate { TempRegistry.CleanOrphans(); });
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+#if DEV
+            DevDriver.Phase("antes do tema");
+#endif
             Theme.Init();
 #if DEV
             DevDriver.ApplyTheme();
+            DevDriver.Phase("tema");
 #endif
             using (var form = new MainForm())
             {
 #if DEV
+                DevDriver.Phase("janela montada");
                 DevDriver.Attach(form);
+                form.Shown += delegate { DevDriver.PhasesDone(); };
 #endif
 #if !DEV
                 if (wanted != null) form.StartLeft = wanted;
@@ -75,7 +89,8 @@ namespace PathGrid.App
                         {
                             target.BeginInvoke((Action)delegate
                             {
-                                if (cmd == SingleInstance.Close) target.Close();
+                                // oculta em segundo plano, a janela volta antes: a pergunta de fechar precisa aparecer
+                                if (cmd == SingleInstance.Close) { target.LeaveBackground(); target.Close(); }
                                 else if (cmd == SingleInstance.Open) target.OpenFromOutside(arg);
                             });
                         }
@@ -92,6 +107,7 @@ namespace PathGrid.App
             // a janela já fechou: o que o dono deixou para trás ao sair assim mesmo vai para o registro, e espera a última
             // gravação das configurações
             MainForm.WriteExitRecord();
+            TempRegistry.Close();
             SettingsWriter.Flush(3000);
 #if DEV
             return DevDriver.ExitCode;

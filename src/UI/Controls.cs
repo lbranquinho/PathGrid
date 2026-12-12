@@ -86,7 +86,7 @@ namespace PathGrid.UI
             g.Clear(BackColor);
             Palette p = Theme.P;
             var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            float rad = Theme.Sf(6);
+            float rad = Theme.Sf(8);
             Color fore = p.Text;
             switch (Kind)
             {
@@ -107,8 +107,8 @@ namespace PathGrid.UI
                     break;
                 }
                 case BtnKind.Secondary:
-                    Theme.FillRound(g, Hover ? Theme.Mix(p.Card, p.CardHi, Down ? 1f : 0.6f) : p.Card, r, rad);
-                    Theme.DrawRound(g, p.Border, r, rad, 1f);
+                    // sem borda: um preenchimento discreto já diz que é botão
+                    Theme.FillRound(g, Theme.Mix(BackColor, p.Text, Hover ? (Down ? 0.2f : 0.14f) : 0.08f), r, rad);
                     break;
                 case BtnKind.Outline:
                     Theme.FillRound(g, Hover ? Theme.Alpha(p.Blue, 30) : Theme.Alpha(p.Blue, 10), r, rad);
@@ -116,7 +116,7 @@ namespace PathGrid.UI
                     fore = p.Dark ? Theme.Mix(p.Blue, Color.White, 0.35f) : p.Blue;
                     break;
                 case BtnKind.Ghost:
-                    if (Hover) Theme.FillRound(g, p.CardHi, r, rad);
+                    if (Hover) Theme.FillRound(g, Theme.Mix(BackColor, p.Text, Down ? 0.16f : 0.1f), r, rad);
                     fore = p.Text2;
                     break;
             }
@@ -125,7 +125,7 @@ namespace PathGrid.UI
             string text = _busy ? (_busyText ?? "Aguarde...") : Text;
             if (string.IsNullOrEmpty(text))
             {
-                if (!string.IsNullOrEmpty(Glyph)) Theme.Glyph(g, Glyph, 11f, fore, new Rectangle(0, 0, Width, Height));
+                if (!string.IsNullOrEmpty(Glyph)) Theme.Glyph(g, Glyph, 12f, fore, new Rectangle(0, 0, Width, Height));
             }
             else
             {
@@ -357,6 +357,8 @@ namespace PathGrid.UI
         public string EmptyText = "";
         public bool Selectable = true;
 
+        // A cor de uma célula (linha, coluna) pelo papel de Theme.LabelColor ("danger", "3"...); null: a cor de sempre.
+        public Func<int, int, string> CellRole;
         // O texto da dica da linha sob o mouse (null: sem dica). Serve para ler inteiro o que a coluna corta.
         public Func<int, string> RowTip;
         ToolTip _tip;
@@ -677,7 +679,8 @@ namespace PathGrid.UI
                     var cr = new Rectangle(x[k] + cellPad, y, x[k + 1] - x[k] - 2 * cellPad, rh);
                     TextFormatFlags fl = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                         (col.Path ? TextFormatFlags.PathEllipsis : TextFormatFlags.EndEllipsis) | (col.Right ? TextFormatFlags.Right : 0);
-                    Theme.Text(g, cells[k] ?? "", f, col.Main || sel ? p.Text : p.Text2, cr, fl);
+                    string role = CellRole != null ? CellRole(r, k) : null;
+                    Theme.Text(g, cells[k] ?? "", f, role != null ? Theme.LabelColor(role) : col.Main || sel ? p.Text : p.Text2, cr, fl);
                 }
             }
             g.ResetClip();
@@ -701,6 +704,17 @@ namespace PathGrid.UI
                 sb.Append(_sel.Contains(i) ? "* " : "  ").Append(string.Join(" | ", _rows[i])).Append('\n');
             return sb.ToString().TrimEnd('\n');
         }
+    }
+
+    // Caixa de texto que não pede a fonte padrão do Windows Forms ao nascer: pedir faz o GDI+ carregar todas as fontes
+    // instaladas (ver Theme). A fonte vem no construtor, antes de qualquer outra propriedade.
+    public class PTextBox : TextBox
+    {
+        public PTextBox() { }
+        public PTextBox(Font font) { Font = font; }
+
+        // o padrão da TextBox calcula a altura pela fonte, que ainda não chegou
+        protected override Size DefaultSize { get { return new Size(100, 20); } }
     }
 
     // Atalhos para criar rótulos e botões.

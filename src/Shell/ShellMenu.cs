@@ -74,6 +74,20 @@ namespace PathGrid.Shell
             }
         }
 
+        // O primeiro menu de um processo espera o Windows carregar as extensões instaladas (perto de 1 s numa máquina com
+        // muitas); os seguintes saem em menos de 0,1 s. Isto monta e descarta um menu do item, sem dono e sem mostrar, para
+        // essa carga acontecer antes do primeiro clique. Numa thread STA própria, nunca na da interface. Não lança.
+        public static void Warm(string path)
+        {
+            Built b = null;
+            try { b = ForItems(IntPtr.Zero, new[] { path }, false); }
+            catch (Exception) { }   // é só um adiantamento: o menu de verdade diz o que houver
+            finally
+            {
+                if (b != null) b.Dispose();
+            }
+        }
+
 #if DEV
         // Para o condutor de teste: monta o menu pelo mesmo caminho do botão direito (até QueryContextMenu), sem mostrar.
         // count: itens de primeiro nível (sem separadores); verbs: os verbos canônicos que deu para ler, na ordem.

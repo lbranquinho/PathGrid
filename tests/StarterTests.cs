@@ -118,6 +118,8 @@ namespace PathGrid.Tests
                 { @"Core\Transfer.cs", 1 },    // thread da passada
                 { @"Core\RecycleBin.cs", 1 },  // thread da passada
                 { @"Core\StaQueue.cs", 1 },    // iniciada pelo Starter.Serial
+                { @"Core\StaPool.cs", 1 },     // as threads STA das miniaturas e dos ícones grandes: iniciadas pelo Starter.Serial
+                { @"Core\DeviceBackend.cs", 1 },   // a thread dos aparelhos (WPD): uma, na primeira consulta, nunca pedida pela interface
                 { @"Core\SingleInstance.cs", 1 },   // o canal entre processos: uma vez, quando a janela aparece
                 { @"Shell\Icons.cs", 1 },      // uma vez, na primeira pintura
                 { @"UI\Commands.cs", 1 },      // OnSta: iniciada pelo Starter.Serial

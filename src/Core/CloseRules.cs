@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace PathGrid.Core
 {
-    public enum OpKind { Copy, Move, Recycle, DeletePermanent, Undo, Rename, NewFolder }
+    public enum OpKind { Copy, Move, Recycle, DeletePermanent, Undo, Rename, NewFolder, Elevated }
 
     // Uma operação que ainda mexe no disco na hora de fechar a janela.
     public sealed class RunningOp
@@ -116,6 +116,7 @@ namespace PathGrid.Core
                 case OpKind.DeletePermanent: what = "Exclusão definitiva: "; break;
                 case OpKind.Undo: what = "Desfazer: "; break;
                 case OpKind.Rename: what = "Renomear: "; break;
+                case OpKind.Elevated: what = "Repetição como administrador: "; break;
                 default: what = "Nova pasta em "; break;
             }
             return what + op.Title + (op.Cancelled ? " (cancelando)" : "");
@@ -219,6 +220,9 @@ namespace PathGrid.Core
                     break;
                 case OpKind.Rename:
                     lines.Add("a renomeação para " + op.Title + " pode ou não ter acontecido");
+                    break;
+                case OpKind.Elevated:
+                    lines.Add("a repetição como administrador de " + op.Title + " continua sozinha até terminar ou cancelar, e os erros dela ficam sem conferir");
                     break;
                 default:
                     lines.Add("a pasta nova em " + op.Title + " pode ou não ter sido criada");

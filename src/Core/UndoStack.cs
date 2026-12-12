@@ -259,6 +259,9 @@ namespace PathGrid.Core
             readonly bool _allowPermanent;
             readonly List<Step> _steps = new List<Step>();   // na ordem inversa do diário
             readonly HashSet<string> _removing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Só no planejamento dos Renamed: onde um passo anterior deste desfazer deixa um item, e de onde tira.
+            readonly HashSet<string> _arrived = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            readonly HashSet<string> _vacated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             readonly bool _newFolder;   // o diário é só a pasta criada por "nova pasta"
             readonly Journal _journal;
             readonly IList<JournalEntry> _leftBefore;   // o que falhou no desfazer anterior deste diário; null: nenhum
@@ -329,11 +332,28 @@ namespace PathGrid.Core
                         return;
                     case JournalKind.Renamed:
                     case JournalKind.Moved:
-                        it = Stat(e.Path);
-                        if (it == null || !AsLeft(e, it)) { s.State = StepState.Changed; return; }
+                        // Renomear em lote: os passos dependem uns dos outros (a troca de a com b passa por um nome
+                        // intermediário). O item que um passo anterior deste desfazer traz para cá conta como presente,
+                        // e o lugar que um passo anterior esvazia conta como livre.
+                        bool renamed = e.Kind == JournalKind.Renamed;
+                        bool arrives = renamed && _arrived.Contains(e.Path);
+                        it = null;
+                        if (!arrives)
+                        {
+                            if (!(renamed && _vacated.Contains(e.Path))) it = Stat(e.Path);
+                            if (it == null || !AsLeft(e, it)) { s.State = StepState.Changed; return; }
+                        }
                         // Trocar só a caixa das letras: o "ocupado" em From é o próprio item.
                         bool self = string.Equals(e.Path, e.From, StringComparison.OrdinalIgnoreCase);
-                        if (!self && !Free(e.From)) { s.State = StepState.Changed; return; }
+                        bool free = renamed && _arrived.Contains(e.From) ? false : renamed && _vacated.Contains(e.From) ? true : Free(e.From);
+                        if (!self && !free) { s.State = StepState.Changed; return; }
+                        if (renamed)
+                        {
+                            _vacated.Add(e.Path);
+                            _arrived.Remove(e.Path);
+                            _arrived.Add(e.From);
+                            _vacated.Remove(e.From);
+                        }
                         if (e.Kind == JournalKind.Moved && !_loc.SameVolume(e.Path, e.From))
                         {
                             if (it.IsDir) { s.State = StepState.Changed; return; }   // o trabalho de volta só leva arquivos

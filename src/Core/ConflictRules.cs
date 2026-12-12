@@ -41,7 +41,8 @@ namespace PathGrid.Core
                 case ConflictChoice.Replace: return Decision.Replace;
                 case ConflictChoice.KeepBoth: return Decision.KeepBoth;
                 case ConflictChoice.ReplaceIfNewer:
-                    return source.ModifiedUtc > existing.ModifiedUtc ? Decision.Replace : Decision.Skip;
+                    // sem existente não há o que comparar: a cópia vale (o motor só chama com conflito de verdade)
+                    return existing == null || source.ModifiedUtc > existing.ModifiedUtc ? Decision.Replace : Decision.Skip;
                 default: return Decision.Skip;
             }
         }
