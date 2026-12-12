@@ -87,7 +87,6 @@ namespace PathGrid.Core
         public const int CloseSliceMs = 250;          // ao fechar, de quanto em quanto a espera cancela o que entrou na fila
         public const int CloseListMax = 5;            // ao fechar, operações listadas na pergunta; o resto vira "e mais N"
         public const int CloseCheckFailuresMax = 5;   // ao fechar, falhas seguidas de conferir o que roda antes de deixar o dono decidir
-        public const int MenuWarmDelayMs = 1500;      // menu do Windows: quanto depois de a janela aparecer as extensões são carregadas de antemão
         public const int BackgroundTickMs = 1000;     // segundo plano: de quanto em quanto o ícone relê o andamento
         public const int BackgroundBalloonMs = 5000;  // segundo plano: quanto o balão pede para ficar na tela
         public const int BackgroundExitMs = 4000;     // segundo plano: do balão de "tudo terminou" até o programa sair

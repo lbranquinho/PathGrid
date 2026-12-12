@@ -101,6 +101,40 @@ namespace PathGrid.Tests
             T.True(stack >= Tuning.JobStackBytes, "a pilha: " + stack);
         }
 
+        // O lançador sob demanda (o do Deep) não tem thread parado: nasce no pedido, roda a fila na ordem, termina, e o
+        // pedido seguinte cria outra. Com a pilha pedida, para o trabalho que tiver de rodar nela.
+        public static void Starter_OnDemand_ThreadOnlyWhileThereIsWork()
+        {
+            var seen = new List<int>();
+            long stack = 0;
+            var s = new Starter(delegate(Action a) { a(); }, Tuning.JobStackBytes, "teste", true);
+            T.True(!s.ThreadAlive, "sem pedido, sem thread");
+            for (int round = 0; round < 3; round++)
+            {
+                var done = new ManualResetEventSlim(false);
+                int caller = Thread.CurrentThread.ManagedThreadId, on = -1, baseK = round * 3;
+                for (int i = 0; i < 3; i++)
+                {
+                    int k = baseK + i;
+                    s.Run(delegate
+                    {
+                        IntPtr low, high;
+                        GetCurrentThreadStackLimits(out low, out high);
+                        stack = high.ToInt64() - low.ToInt64();
+                        on = Thread.CurrentThread.ManagedThreadId;
+                        lock (seen) seen.Add(k);
+                        if (k == baseK + 2) done.Set();
+                    });
+                }
+                T.True(done.Wait(5000), "rodou na rodada " + round);
+                T.True(on != caller, "em outra thread");
+                T.True(stack >= Tuning.JobStackBytes, "na pilha pedida: " + stack);
+                for (int i = 0; i < 500 && s.ThreadAlive; i++) Thread.Sleep(10);
+                T.True(!s.ThreadAlive, "fila vazia: a thread terminou (rodada " + round + ")");
+            }
+            lock (seen) T.Eq("0,1,2,3,4,5,6,7,8", string.Join(",", seen), "na ordem, nada perdido");
+        }
+
         // A regra: pool e Task só pelo Starter (a interface só enfileira). Uma thread nova só nos lugares conhecidos, cada
         // um com o motivo de poder estar ali; uma nova precisa de motivo e de entrar nesta lista.
         public static void Starter_Rule_PoolOnlyThroughStarter_ThreadsKnown()
@@ -111,7 +145,7 @@ namespace PathGrid.Tests
             var thread = new Regex(@"new\s+Thread\(");
             var known = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
             {
-                { @"Core\Starter.cs", 2 },     // a thread de cada lançador e a do Deep, criada pelo lançador
+                { @"Core\Starter.cs", 2 },     // a thread de cada lançador (a do Deep, sob demanda, criada pelo Serial) e a do trabalho do Deep, criada pelo lançador
                 { @"Core\CopyQueue.cs", 3 },   // a da fila (uma vez, na primeira cópia) e as que a thread da fila cria
                 { @"Core\Job.cs", 1 },         // thread da passada
                 { @"Core\Scanner.cs", 1 },     // thread da passada

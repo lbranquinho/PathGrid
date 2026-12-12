@@ -197,7 +197,7 @@ namespace PathGrid.App
             if (v == "marcacao" || v == "soltar" || v == "censo" || v == "falharordenar" || v == "menuprobe" || v == "filatexto" || v == "favlista" || v == "tabelafontes" || v == "comparar" || v == "compsel" || v == "compfim" || v == "compver" ||
                 v == "ejetarver" || v == "abas" || v == "buscaver" || v == "buscacancelar" || v == "buscafechar" || v == "buscalocal" || v == "buscacaixa" || v == "miniaturas") return true;
             foreach (string p in new[] { "newfolder:", "rename:", "shot:", "confirm:", "properties:", "rolar:", "digitar:", "tecla:", "botao:", "sobre:", "teclas:", "menu:", "menuverb:",
-                "selecionar:", "reentrar:", "ordenar:", "abrir:", "medir:", "foco:", "conferir:", "fila:", "aguardar:", "fechar:", "travar:", "copiapresa:", "fecharpresa:", "sessao:", "resolve:", "detailshot:", "optionsshot:", "barramenu:", "favmenu:", "favabrir:", "favremover:", "opcoes:", "admin:", "segundoplano:", "zipcancel:", "lote:", "comparar:", "buscar:", "buscar&:", "buscalenta:", "aba:", "ejetar:", "modo:", "miniaturas:", "miniatura:", "miniaturalenta:", "medirrolagem:", "clicar:", "ativar:" })
+                "selecionar:", "reentrar:", "ordenar:", "abrir:", "medir:", "foco:", "conferir:", "fila:", "aguardar:", "usar:", "fechar:", "travar:", "copiapresa:", "fecharpresa:", "sessao:", "resolve:", "detailshot:", "optionsshot:", "barramenu:", "favmenu:", "favabrir:", "favremover:", "opcoes:", "admin:", "segundoplano:", "zipcancel:", "lote:", "comparar:", "buscar:", "buscar&:", "buscalenta:", "aba:", "ejetar:", "modo:", "miniaturas:", "miniatura:", "miniaturalenta:", "medirrolagem:", "clicar:", "ativar:" })
                 if (v.StartsWith(p, StringComparison.Ordinal) && v.Length > p.Length) return true;
             return false;
         }
@@ -683,6 +683,17 @@ namespace PathGrid.App
                     if (!int.TryParse(arg, out ms) || ms < 1) { Fail("aguardar:<ms> espera um número: " + arg); Finish(); return true; }
                     After(ms, next);
                     return true;
+                case "usar":
+                    {
+                        // o primeiro sinal de uso (uma tecla Shift de verdade na fila de mensagens) e a espera pedida:
+                        // mede quanto a carga antecipada do menu do Windows adianta até o menu ser pedido
+                        int lead;
+                        if (!int.TryParse(arg, out lead) || lead < 0) { Fail("usar:<ms> espera um número: " + arg); Finish(); return true; }
+                        PostMessageW(left.List.Handle, 0x100 /*WM_KEYDOWN*/, (UIntPtr)0x10u, IntPtr.Zero);
+                        PostMessageW(left.List.Handle, 0x101 /*WM_KEYUP*/, (UIntPtr)0x10u, new IntPtr(unchecked((int)0xC0000001)));
+                        After(Math.Max(1, lead), next);
+                        return true;
+                    }
                 case "travar":
                     // prende a thread da interface de propósito: o vigia da meta M2 tem de registrar
                     int block;

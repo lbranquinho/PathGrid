@@ -551,19 +551,59 @@ namespace PathGrid.UI
             _eject.Sync();
             _side.Reload();
             Active.List.Focus();
-            // um pouco depois de a janela aparecer, fora da thread da interface: o primeiro botão direito não espera o
-            // Windows carregar as extensões do menu. A pasta do Windows serve de item: sempre existe e é local.
-            var warm = new Timer { Interval = Tuning.MenuWarmDelayMs };
-            warm.Tick += delegate
-            {
-                warm.Dispose();
-                if (!IsDisposed) Commands.WarmShellMenu(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
-            };
-            warm.Start();
+            // as extensões do menu do Windows só são carregadas de antemão no primeiro sinal de uso (ver FirstUseFilter)
+            Application.AddMessageFilter(new FirstUseFilter(this));
 #if DEV
             Application.AddMessageFilter(new LastMessageFilter());
             _stalls = new StallWatch(this);
 #endif
+        }
+
+        // Carregar as extensões do menu do Windows de antemão custa uns 6 MB de memória e 55 DLLs: uma janela aberta e
+        // parada não paga isso. O primeiro sinal de uso (o mouse andando sobre o programa, uma tecla, um botão do mouse
+        // ou a roda) dispara a carga fora da thread da interface, e o primeiro botão direito já a encontra feita ou
+        // adiantada. O mouse vem antes do clique, e a carga leva perto de 1 s: só o botão apertado não daria tempo.
+        // A pasta do Windows serve de item: sempre existe e é local. Vale uma vez por processo.
+        sealed class FirstUseFilter : IMessageFilter
+        {
+            const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201,
+                WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_MOUSEWHEEL = 0x20A, WM_XBUTTONDOWN = 0x20B;
+
+            readonly MainForm _form;
+            bool _done, _mouseSeen;
+            Point _mouseAt;
+
+            public FirstUseFilter(MainForm form) { _form = form; }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (_done) return false;
+                switch (m.Msg)
+                {
+                    case WM_MOUSEMOVE:
+                        // a janela que abre debaixo do cursor recebe um WM_MOUSEMOVE sem ninguém mexer: só conta
+                        // quando o cursor mudou de lugar desde o primeiro
+                        Point now = Cursor.Position;
+                        if (!_mouseSeen) { _mouseSeen = true; _mouseAt = now; }
+                        else if (now != _mouseAt) Fire();
+                        break;
+                    case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+                    case WM_MOUSEWHEEL: case WM_XBUTTONDOWN:
+                        Fire();
+                        break;
+                }
+                return false;
+            }
+
+            void Fire()
+            {
+                _done = true;
+                if (_form.IsDisposed) return;
+                Commands.WarmShellMenu(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+                // tirar o filtro fica para depois desta mensagem: a lista de filtros está sendo percorrida
+                FirstUseFilter self = this;
+                _form.BeginInvoke((Action)delegate { Application.RemoveMessageFilter(self); });
+            }
         }
 
         // O que a barra de estado mostra agora (o condutor de teste e o aviso de ordenação que falhou).
