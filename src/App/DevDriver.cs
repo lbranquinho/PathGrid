@@ -19,8 +19,8 @@ namespace PathGrid.App
     // e paste (cola no painel esquerdo). Pode vir várias vezes; cada comando espera a fila ficar ociosa, o
     // que ele disparou terminar e os dois painéis relerem, e escreve uma linha na saída.
     // Para olhar a tela: copy& (começa a copiar sem esperar), zip& (o mesmo para compactar), wait (espera tudo terminar), edit (F2 no item em foco),
-    // tema (troca o tema sem gravar), shot:<png> (foto da janela agora), confirm:<png> (Shift+Del, foto do pedido de
-    // confirmação e Cancelar), properties:<png> (Alt+Enter; confere se a janela continua respondendo, tira a foto e fecha),
+    // tema (troca o tema sem gravar), shot:<png> (foto da janela agora), confirm:<png>[:sim][:tecla] (Shift+Del, foto do pedido de
+    // confirmação e Cancelar; com :sim, Excluir; com :tecla, pela tecla no controle em foco), properties:<png> (Alt+Enter; confere se a janela continua respondendo, tira a foto e fecha),
     // rolar:<linhas> (rola a lista esquerda; negativo sobe), digitar:<texto> e tecla:<alt+left|ctrl+r|esc...> (no controle em foco,
     // sem sair do processo), sobre:<linha do painel direito ou ->[:ctrl|:shift] e soltar (arrastar a seleção esquerda para o
     // painel direito, simulado dentro do processo pelos mesmos eventos de soltar), teclas:<c|x|v...> (copiar, recortar e
@@ -55,8 +55,10 @@ namespace PathGrid.App
     // Fase 4, miniaturas: modo:<grande|medio|detalhes>[:d] troca o modo de exibição da aba da frente (do lado esquerdo;
     // com :d, do direito), como o menu Visualizar; miniaturas[:d] espera a fila das miniaturas esvaziar e escreve o modo,
     // a grade e as contas; miniatura:<nome> diz o que o quadro desse item mostra; miniaturalenta:<nome>:<ms> faz a
-    // extração dos arquivos com <nome> no caminho demorar <ms> (para o prazo); medirrolagem:<páginas> rola a lista
-    // esquerda página a página, pintando a cada uma, e escreve quanto a interface levou em cada passo (rolar e pintar);
+    // extração dos arquivos com <nome> no caminho demorar <ms> (para o prazo);
+    // medirrolagem:<passos>[:pagina|acima|linha|roda|tecla[:<ms>]] rola a lista esquerda passo a passo (uma página pela barra,
+    // para baixo ou para cima, uma linha pela barra, um dente da roda ou Page Down; um passo a cada <ms>, 15 se não vier), pintando a cada um, e
+    // escreve quanto a interface levou em cada passo (os 5 primeiros um a um, rolar e pintar em separado);
     // clicar:<nome>[:nome] clica com o botão esquerdo no quadro do item (no meio da miniatura, ou no pé do nome).
     // Tema: ativar:<e|d> deixa o painel esquerdo ou o direito como o ativo daqui em diante (para as fotos).
     static class DevDriver
@@ -105,13 +107,21 @@ namespace PathGrid.App
         }
 
         // Os dois painéis listaram pela primeira vez: a última fase é a pintura com as listas, e a linha vai para o registro.
-        static bool _phasesWritten;
+        static bool _phasesWritten, _phasesPainted;
 
         static void PhasesListed()
         {
             if (_phasesWritten) return;
             _phasesWritten = true;
             Phase("painéis listados");
+        }
+
+        // A pintura com as listas, forçada para o relógio parar no fim dela (sem isto ela viria depois, quando a fila de
+        // mensagens esvaziasse).
+        static void PhasesPainted()
+        {
+            if (_phasesPainted) return;
+            _phasesPainted = true;
             _form.Update();
             Phase("listas pintadas");
             string line = "fases (ms): " + _phases + " | fontes: " + Theme.FontKeys;
@@ -261,9 +271,30 @@ namespace PathGrid.App
             if (_ready || !_leftLoaded || !_rightLoaded || _form.LeftPane.IsLoading || _form.RightPane.IsLoading) return;
             _ready = true;
             PhasesListed();
-            if (Select != null) _form.LeftPane.List.SelectMatching(Select);
-            if (_commands.Count == 0) ScheduleMiddleShot();
-            RunCommand(0);
+            // Quem chama é a entrega da listagem do painel, no meio de uma mensagem da interface. O que o condutor faz em
+            // seguida vai em outras mensagens, como a pintura e a tecla de quem usa o programa: a pintura forçada da
+            // medição numa (pedida à janela; a entrega é um pedido ao painel), a seleção e o primeiro comando em outra
+            // (a batida de um relógio, que como uma tecla só chega depois dos pedidos e das pinturas pendentes). Tudo
+            // junto dentro da entrega somava mais de 100 ms numa mensagem só e o vigia da M2 acusava uma travada que só
+            // existe com o condutor (medido em 12/12 com 20.000 itens: 105 a 120 ms).
+            Post(delegate
+            {
+                PhasesPainted();
+                After(1, delegate
+                {
+                    if (_finished || _form.IsDisposed) return;
+                    if (Select != null) _form.LeftPane.List.SelectMatching(Select);
+                    if (_commands.Count == 0) ScheduleMiddleShot();
+                    RunCommand(0);
+                });
+            });
+        }
+
+        // Na próxima mensagem da interface (nada, se a janela já fechou).
+        static void Post(Action a)
+        {
+            try { _form.BeginInvoke((Action)delegate { if (!_finished && !_form.IsDisposed) a(); }); }
+            catch (InvalidOperationException) { }
         }
 
         // /shotAfterMs: a foto do meio, contada do começo do último comando (que pode esperar a cópia terminar).
@@ -294,6 +325,7 @@ namespace PathGrid.App
             wait.Tick += delegate
             {
                 if (_savingShots > 0 || _middlePending) return;   // uma foto pedida por shot:, confirm: ou /shotAfterMs ainda por gravar
+                if (_form.LeftPane.Measuring) return;             // a medição da meta M5 vai em várias mensagens
                 wait.Dispose();
                 if (ShotFile != null) TakeShot();
                 else Finish();
@@ -447,6 +479,8 @@ namespace PathGrid.App
                     });
                     return true;
                 case "confirm":
+                    bool byKey = arg.EndsWith(":tecla", StringComparison.Ordinal);
+                    if (byKey) arg = arg.Substring(0, arg.Length - 6);
                     Job before = Commands.LastJob;
                     string seen = null;
                     // o pedido de confirmação é modal: o relógio da janela continua batendo dentro dele
@@ -457,12 +491,15 @@ namespace PathGrid.App
                             {
                                 seen = x.Text;
                                 Form dlg = x;
-                                SaveShot(dlg, arg, delegate(string e) { if (e != null) Out("confirm: " + e); });
-                                dlg.Close();   // Cancelar
+                                bool yes = arg.EndsWith(":sim", StringComparison.Ordinal);
+                                SaveShot(dlg, yes ? arg.Substring(0, arg.Length - 4) : arg, delegate(string e) { if (e != null) Out("confirm: " + e); });
+                                if (yes) dlg.DialogResult = DialogResult.OK;   // Excluir
+                                else dlg.Close();   // Cancelar
                                 break;
                             }
                     });
-                    Commands.Delete(_form, true);
+                    if (byKey) Out("confirm: Shift+Del " + PressKey("shift+delete"));
+                    else Commands.Delete(_form, true);
                     // depois da foto (a gravação ainda pode estar em andamento: wait ou o fim esperam)
                     After(800, delegate
                     {
@@ -947,22 +984,36 @@ namespace PathGrid.App
                     }
                 case "medirrolagem":
                     {
+                        // medirrolagem:<passos>[:pagina|acima|linha|roda|tecla[:<intervalo em ms>]]: cada passo é uma página pela barra
+                        // (o padrão; acima: uma página para cima), uma linha pela barra, um dente da roda do mouse ou a tecla Page Down
                         int pages;
-                        if (!int.TryParse(arg, out pages) || pages < 1) { Fail("medirrolagem:<páginas>: " + arg); Finish(); return true; }
+                        string[] rollParts = arg.Split(':');
+                        string how = rollParts.Length > 1 ? rollParts[1] : "pagina";
+                        int every = 15;
+                        if (!int.TryParse(rollParts[0], out pages) || pages < 1 || (rollParts.Length > 2 && (!int.TryParse(rollParts[2], out every) || every < 1)) ||
+                            (how != "pagina" && how != "acima" && how != "linha" && how != "roda" && how != "tecla"))
+                        { Fail("medirrolagem:<passos>[:pagina|acima|linha|roda|tecla[:<ms>]]: " + arg); Finish(); return true; }
                         var times = new List<double>();
-                        var step = new Timer { Interval = 15 };
+                        var firstSteps = new System.Text.StringBuilder();
+                        var step = new Timer { Interval = every };
                         step.Tick += delegate
                         {
                             var one = System.Diagnostics.Stopwatch.StartNew();
-                            SendMessageW(left.List.Handle, 0x115 /*WM_VSCROLL*/, (UIntPtr)3u /*SB_PAGEDOWN*/, IntPtr.Zero);
+                            if (how == "roda") SendMessageW(left.List.Handle, 0x20A /*WM_MOUSEWHEEL*/, (UIntPtr)unchecked((uint)(-120 << 16)), IntPtr.Zero);
+                            else if (how == "tecla") SendMessageW(left.List.Handle, 0x100 /*WM_KEYDOWN*/, (UIntPtr)0x22u /*VK_NEXT*/, new IntPtr(1));
+                            else SendMessageW(left.List.Handle, 0x115 /*WM_VSCROLL*/, (UIntPtr)(how == "linha" ? 1u /*SB_LINEDOWN*/ : how == "acima" ? 2u /*SB_PAGEUP*/ : 3u /*SB_PAGEDOWN*/), IntPtr.Zero);
+                            double scrollMs = one.Elapsed.TotalMilliseconds;
                             left.List.Update();
                             times.Add(one.Elapsed.TotalMilliseconds);
+                            // os primeiros passos, um a um: rolar (a mensagem) e pintar, em separado
+                            if (times.Count <= 5) firstSteps.Append(times.Count == 1 ? "" : ", ").Append(scrollMs.ToString("0.0")).Append(" + ").Append((one.Elapsed.TotalMilliseconds - scrollMs).ToString("0.0"));
                             if (times.Count < pages) return;
                             step.Dispose();
+                            Out("medirrolagem: os 5 primeiros passos (rolar + pintar, ms): " + firstSteps + "; a primeira linha à vista ficou sendo a " + left.List.TopRow);
                             times.Sort();
                             double sum = 0;
                             foreach (double t in times) sum += t;
-                            Out("medirrolagem: " + pages + " páginas; por passo (rolar e pintar): média " + (sum / times.Count).ToString("0.0") + " ms, mediana " +
+                            Out("medirrolagem: " + pages + " passos (" + how + ", a cada " + every + " ms); por passo (rolar e pintar): média " + (sum / times.Count).ToString("0.0") + " ms, mediana " +
                                 times[times.Count / 2].ToString("0.0") + " ms, pior " + times[times.Count - 1].ToString("0.0") + " ms; " + left.List.ThumbState());
                             next();
                         };

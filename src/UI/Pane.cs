@@ -2052,56 +2052,106 @@ namespace PathGrid.UI
 #if DEV
         // Meta M5: primeira pintura com linhas, lista completa ordenada, rolar até o fim, ordenar por data,
         // Reload com seleção pequena, selecionar tudo e Reload com tudo selecionado.
+        // Cada medida vai na sua mensagem da interface, pela batida de um relógio: as cinco seguidas dentro da entrega da
+        // listagem somavam 145 a 170 ms numa mensagem só (medido em 12/12), e o vigia da M2 acusava uma travada que era
+        // do medidor. Um BeginInvoke atrás do outro não serve: o Windows Forms atende na mesma mensagem todos os pedidos
+        // que o mesmo controle tem na fila, inclusive os que chegam enquanto ele atende.
         void Measure(long firstMs, long fullMs)
         {
             FileList list = _list;
             ListModel m = list.Model;
             int n = m.Count;
             if (n == 0) return;
-            Stopwatch sw = Stopwatch.StartNew();
-            list.EnsureVisible(n - 1);
-            list.Update();
-            long scrollMs = sw.ElapsedMilliseconds;
-
-            // o mesmo que o primeiro clique no cabeçalho "Data de modificação"
-            sw.Restart();
-            m.Key = SortKey.Modified;
-            m.Ascending = false;
-            m.Apply();
-            long sortApplyMs = sw.ElapsedMilliseconds;
-            list.Reload();
-            list.Update();
-            long sortMs = sw.ElapsedMilliseconds;
-
-            list.SelectByName(m[n / 2].Name);
-            m.Apply();
-            sw.Restart();
-            list.Reload();
-            long reloadSmallMs = sw.ElapsedMilliseconds;
-            list.Update();
-            bool keptSel = list.SelectedItemsList.Count == 1 && list.FocusedItemOrNull != null;
-
-            sw.Restart();
-            list.SelectAll();
-            list.Update();
-            long selectAllMs = sw.ElapsedMilliseconds;
-            sw.Restart();
-            int selected = list.SelectedItemsList.Count;
-            long snapshotMs = sw.ElapsedMilliseconds;
-            m.Apply();
-            sw.Restart();
-            list.Reload();
-            long reloadAllMs = sw.ElapsedMilliseconds;
-            list.Update();
-
-            string line = "itens " + n + " | primeira pintura " + firstMs + " ms | lista completa ordenada " + fullMs +
-                " ms | rolar ao fim " + scrollMs + " ms | ordenar por data " + sortMs + " ms (Apply " + sortApplyMs +
-                " ms) | Reload com 1 selecionado " + reloadSmallMs + " ms (seleção mantida: " + (keptSel ? "sim" : "não") +
-                ") | selecionar tudo " + selectAllMs + " ms | SelectedItemsList " + selected + " em " + snapshotMs +
-                " ms | Reload com tudo selecionado " + reloadAllMs + " ms";
-            Say("M5: " + line);
-            Starter.Shared.Run(delegate { Log.Info("M5", line); });
+            int gen = _gen;
+            long scrollMs = 0, sortApplyMs = 0, sortMs = 0, reloadSmallMs = 0, selectAllMs = 0, snapshotMs = 0, reloadAllMs = 0;
+            int selected = 0;
+            bool keptSel = false;
+            var steps = new List<Action>();
+            steps.Add(delegate
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                list.EnsureVisible(n - 1);
+                list.Update();
+                scrollMs = sw.ElapsedMilliseconds;
+            });
+            steps.Add(delegate
+            {
+                // o mesmo que o primeiro clique no cabeçalho "Data de modificação"
+                Stopwatch sw = Stopwatch.StartNew();
+                m.Key = SortKey.Modified;
+                m.Ascending = false;
+                m.Apply();
+                sortApplyMs = sw.ElapsedMilliseconds;
+                list.Reload();
+                list.Update();
+                sortMs = sw.ElapsedMilliseconds;
+            });
+            steps.Add(delegate
+            {
+                list.SelectByName(m[n / 2].Name);
+                m.Apply();
+                Stopwatch sw = Stopwatch.StartNew();
+                list.Reload();
+                reloadSmallMs = sw.ElapsedMilliseconds;
+                list.Update();
+                keptSel = list.SelectedItemsList.Count == 1 && list.FocusedItemOrNull != null;
+            });
+            steps.Add(delegate
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                list.SelectAll();
+                list.Update();
+                selectAllMs = sw.ElapsedMilliseconds;
+                sw.Restart();
+                selected = list.SelectedItemsList.Count;
+                snapshotMs = sw.ElapsedMilliseconds;
+            });
+            steps.Add(delegate
+            {
+                m.Apply();
+                Stopwatch sw = Stopwatch.StartNew();
+                list.Reload();
+                reloadAllMs = sw.ElapsedMilliseconds;
+                list.Update();
+                string line = "itens " + n + " | primeira pintura " + firstMs + " ms | lista completa ordenada " + fullMs +
+                    " ms | rolar ao fim " + scrollMs + " ms | ordenar por data " + sortMs + " ms (Apply " + sortApplyMs +
+                    " ms) | Reload com 1 selecionado " + reloadSmallMs + " ms (seleção mantida: " + (keptSel ? "sim" : "não") +
+                    ") | selecionar tudo " + selectAllMs + " ms | SelectedItemsList " + selected + " em " + snapshotMs +
+                    " ms | Reload com tudo selecionado " + reloadAllMs + " ms";
+                Say("M5: " + line);
+                Starter.Shared.Run(delegate { Log.Info("M5", line); });
+            });
+            int at = 0;
+            Measuring = true;
+            var tick = new Timer { Interval = 1 };
+            tick.Tick += delegate
+            {
+                // a pasta mudou ou a lista foi trocada no meio: a medição não vale mais
+                bool stop = IsDisposed || gen != _gen || m.Count != n;
+                if (!stop)
+                {
+                    // um passo que lança encerra a medição: sem isto o relógio seguiria batendo e o condutor esperando
+                    try
+                    {
+                        steps[at++]();
+                        stop = at >= steps.Count;
+                    }
+                    catch (Exception ex)
+                    {
+                        stop = true;
+                        Say("M5: a medição falhou no passo " + at + ": " + ex.Message);
+                        Starter.Shared.Run(delegate { Log.Error("M5", ex); });
+                    }
+                }
+                if (!stop) return;
+                tick.Dispose();
+                Measuring = false;
+            };
+            tick.Start();
         }
+
+        // Para o condutor de teste: a medição da meta M5 ainda não terminou.
+        internal bool Measuring;
 #endif
     }
 }

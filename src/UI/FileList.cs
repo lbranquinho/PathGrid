@@ -917,6 +917,9 @@ namespace PathGrid.UI
         // Para o condutor de teste: o mesmo caminho do clique no cabeçalho da coluna.
         internal void ClickHeader(int column) { OnColumnClick(new ColumnClickEventArgs(column)); }
 
+        // Para o condutor de teste: a primeira linha à vista.
+        internal int TopRow { get { return IsHandleCreated ? TopIndex() : -1; } }
+
 
         // Para o condutor de teste: foco, marca de seleção (âncora do Shift) e seleção, como o controle os tem agora.
         internal string FocusState()
@@ -1127,7 +1130,7 @@ namespace PathGrid.UI
             if (i < 0 || i >= _shown.Length) return false;
             Marking k = _marking;
             if (k != null && k.Mask[i]) return k.Select;
-            return (Send(LVM_GETITEMSTATE, i, (int)LVIS_SELECTED) & (int)LVIS_SELECTED) != 0;
+            return (Ask(LVM_GETITEMSTATE, i, (int)LVIS_SELECTED) & (int)LVIS_SELECTED) != 0;
         }
 
         // A seleção é uma faixa arredondada, recuada das bordas; linhas vizinhas selecionadas se juntam num bloco só.
@@ -1408,7 +1411,18 @@ namespace PathGrid.UI
             return (int)(long)SendMessage(Handle, msg, new IntPtr(w), new IntPtr(l));
         }
 
-        int Next(int start, int flags) { return Send(LVM_GETNEXTITEM, start, flags); }
+        // Uma pergunta ao controle sem a volta pelo Windows Forms. Send entra pela fila de janelas do Windows e volta
+        // por este WndProc até chegar ao controle (perto de 1 µs por pergunta, medido em 12/12: ler 99.999 linhas
+        // selecionadas levava 100 a 110 ms); aqui a mensagem vai direto ao procedimento do controle. Só para perguntas
+        // que não mudam nada (a próxima linha selecionada, o estado de uma linha), feitas aos milhares.
+        int Ask(int msg, int w, int l)
+        {
+            Message m = Message.Create(Handle, msg, new IntPtr(w), new IntPtr(l));
+            DefWndProc(ref m);
+            return (int)(long)m.Result;
+        }
+
+        int Next(int start, int flags) { return Ask(LVM_GETNEXTITEM, start, flags); }
 
         // index -1 = todos os itens numa mensagem só.
         void SetState(int index, uint state, uint mask)
@@ -1423,9 +1437,7 @@ namespace PathGrid.UI
             if (index == cur || index < 0) return;
             if (_tiles)
             {
-                // a grade rola em pixels: a distância entre a fileira do item e a que está no topo
-                Rectangle a, b;
-                if (ItemRect(index, LVIR_ICON, out a) && ItemRect(Math.Max(cur, 0), LVIR_ICON, out b) && a.Y != b.Y) Send(LVM_SCROLL, 0, a.Y - b.Y);
+                TileScrollTo(index);
                 return;
             }
             int rowH = GetItemRect(0).Height;
@@ -1487,6 +1499,13 @@ namespace PathGrid.UI
                 finally { UiTrace.End(); }
                 return;
             }
+            if (m.Msg == WM_VSCROLL && PageScroll(ref m))
+            {
+                Action paged = Scrolled;
+                if (paged != null) paged();
+                PumpSoon();
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == WM_VSCROLL || m.Msg == WM_HSCROLL || m.Msg == WM_MOUSEWHEEL)
             {
@@ -1495,6 +1514,35 @@ namespace PathGrid.UI
                 PumpSoon();   // o que saiu da tela deixa a fila das miniaturas
             }
         }
+
+        // Uma página pela barra de rolagem (o clique no trilho). O controle do Windows anima essa rolagem dentro da própria
+        // mensagem, em dezenas de pinturas pequenas: medido em 12/12, 105 a 130 ms nos ícones e 52 a 67 ms nos detalhes em
+        // cada uma das quatro primeiras páginas seguidas (depois ele rola de uma vez), com a thread da interface presa do
+        // começo ao fim (meta M2). Aqui a página é rolada de uma vez: nos detalhes as linhas que cabem na lista, como o
+        // controle faz; nos ícones as fileiras inteiras que cabem (TileScrollTo).
+        // true: rolado, e a resposta já está em m.Result.
+        bool PageScroll(ref Message m)
+        {
+            int code = (int)(m.WParam.ToInt64() & 0xFFFF);
+            if ((code != SB_PAGEUP && code != SB_PAGEDOWN) || !IsHandleCreated || _shown.Length == 0) return false;
+            bool down = code == SB_PAGEDOWN;
+            if (_tiles)
+            {
+                // fileiras inteiras: a primeira à vista dá lugar à que está uma página adiante (ou atrás)
+                TileScrollTo(ViewRules.PageTop(TopIndex(), down, TileColumns(), _tile.Height + Theme.S(Tuning.TileGap), ClientSize.Height, _shown.Length));
+            }
+            else
+            {
+                Rectangle row;
+                if (!ItemRect(0, LVIR_BOUNDS, out row) || row.Height <= 0) return false;
+                int page = Math.Max(1, Send(LVM_GETCOUNTPERPAGE, 0, 0)) * row.Height;
+                Send(LVM_SCROLL, 0, down ? page : -page);
+            }
+            m.Result = IntPtr.Zero;
+            return true;
+        }
+
+        const int SB_PAGEUP = 2, SB_PAGEDOWN = 3;
 
         // O cabeçalho pede o desenho de cada coluna. O Windows Forms, antes de chamar OnDrawColumnHeader, cria uma fonte a
         // partir da do cabeçalho (Font.FromHfont), e a primeira criação assim carrega a tabela de todas as fontes instaladas

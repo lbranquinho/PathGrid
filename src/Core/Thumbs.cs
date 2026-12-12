@@ -106,6 +106,29 @@ namespace PathGrid.Core
             first = (int)f;
             end = (int)Math.Min(count, e);
         }
+
+        // Uma página pela barra de rolagem numa grade de quadros: o item que passa a ser o primeiro à vista, a partir do
+        // primeiro à vista agora (top). Anda as fileiras inteiras que cabem na lista (pelo menos uma), para baixo ou para
+        // cima, sem passar do primeiro nem do último item. -1 se não há o que rolar.
+        public static int PageTop(int top, bool down, int cols, int rowHeight, int clientHeight, int count)
+        {
+            if (count <= 0 || cols <= 0 || rowHeight <= 0) return -1;
+            long step = (long)cols * Math.Max(1, clientHeight / rowHeight);
+            long to = Math.Max(0, Math.Min(top, count - 1)) + (down ? step : -step);
+            return (int)Math.Max(0, Math.Min(count - 1, to));
+        }
+
+        // Para deixar a fileira de um item no alto da grade trazendo itens para a vista: o item que é pedido antes dele,
+        // de uma fileira que só aparece (no pé da lista ou abaixo dele) quando a do item está no alto. Trazido esse, o
+        // item fica na primeira fileira ou acima dela; trazido o item em seguida, a fileira dele para no alto. Perto do
+        // fim é o último item: a grade rola até o fim e o item já fica à vista.
+        public static int BelowForTop(int index, int cols, int rowHeight, int clientHeight, int count)
+        {
+            if (count <= 0) return -1;
+            if (cols <= 0 || rowHeight <= 0) return Math.Max(0, Math.Min(index, count - 1));
+            long rows = Math.Max(0, clientHeight) / rowHeight + 2;
+            return (int)Math.Max(0, Math.Min(count - 1, index + (long)cols * rows));
+        }
     }
 
     // O que identifica uma miniatura guardada: o arquivo, o tamanho e a data dele (mudou um dos dois, é outra miniatura)

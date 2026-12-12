@@ -74,12 +74,23 @@ namespace PathGrid.UI
                 BeginUpdate();
                 try
                 {
+                    UiTrace.Begin("trocar a visão do controle");
                     View = tiles ? View.LargeIcon : View.Details;
+                    UiTrace.End();
+                    UiTrace.Begin("medidas do quadro");
                     SetTileMetrics();
+                    UiTrace.End();
                 }
-                finally { EndUpdateNoPaint(); }
+                finally
+                {
+                    UiTrace.Begin("EndUpdate");
+                    EndUpdateNoPaint();
+                    UiTrace.End();
+                }
                 TileLabelCheck();
+                UiTrace.Begin("rolagem");
                 if (top > 0 && top < _shown.Length) ScrollToTop(top);
+                UiTrace.End();
                 FitColumns();
                 Invalidate();
                 InvalidateHeader();
@@ -212,6 +223,19 @@ namespace PathGrid.UI
             int first, end;
             VisibleRange(out first, out end);
             return first;
+        }
+
+        // Nos ícones: rola até a fileira do item index ficar no alto da lista (ou até o fim, se depois dela não há uma
+        // página inteira). Pedir ao controle uma rolagem em pixels (LVM_SCROLL) nos ícones faz ele animar o caminho dentro
+        // da mensagem, por uns 110 ms com a interface presa (medido em 12/12); trazer um item para a vista
+        // (LVM_ENSUREVISIBLE) rola de uma vez. Por isso em dois pedidos: primeiro o item que fica no pé da lista quando a
+        // fileira pedida está no alto, depois o próprio item, que então sobe só o que falta para aparecer inteiro.
+        void TileScrollTo(int index)
+        {
+            if (!IsHandleCreated || index < 0 || index >= _shown.Length) return;
+            int below = ViewRules.BelowForTop(index, TileColumns(), _tile.Height + Theme.S(Tuning.TileGap), ClientSize.Height, _shown.Length);
+            if (below > index) Send(LVM_ENSUREVISIBLE, below, 0);
+            Send(LVM_ENSUREVISIBLE, index, 0);
         }
 
         // ------------------------------------------------------------ desenho do quadro

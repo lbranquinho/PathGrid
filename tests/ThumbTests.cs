@@ -83,6 +83,33 @@ namespace PathGrid.Tests
             T.Eq(ThumbKind.Thumbnail, ViewRules.KindOfName(null), "nome nulo: pergunta ao Windows (que dirá que não há)");
         }
 
+        public static void View_PageTop_WholeRowsWithinTheList()
+        {
+            T.Eq(72, ViewRules.PageTop(0, true, 8, 100, 908, 100000), "nove fileiras inteiras de oito cabem em 908");
+            T.Eq(288, ViewRules.PageTop(360, false, 8, 100, 908, 100000), "para cima, a mesma distância");
+            T.Eq(0, ViewRules.PageTop(40, false, 8, 100, 908, 100000), "não passa do primeiro item");
+            T.Eq(99999, ViewRules.PageTop(99960, true, 8, 100, 908, 100000), "não passa do último item");
+            T.Eq(6, ViewRules.PageTop(0, true, 6, 148, 100, 1000), "lista mais baixa que um quadro: anda uma fileira");
+            T.Eq(4, ViewRules.PageTop(0, true, 8, 100, 908, 5), "poucos itens: o último");
+            T.Eq(-1, ViewRules.PageTop(0, true, 8, 100, 908, 0), "lista vazia: nada a rolar");
+            T.Eq(-1, ViewRules.PageTop(0, true, 0, 100, 908, 10), "grade ainda sem colunas: nada a rolar");
+            T.Eq(-1, ViewRules.PageTop(0, true, 8, 0, 908, 10), "quadro sem altura: nada a rolar");
+            T.Eq(2147483646, ViewRules.PageTop(2147483000, true, 4096, 1, 100000, 2147483647), "a conta não estoura com números enormes");
+        }
+
+        public static void View_BelowForTop_RowBelowTheFold()
+        {
+            // 908 de altura e fileiras de 100: com a fileira do item no alto aparecem dez (a décima em parte); o item pedido
+            // antes está duas fileiras depois da nona, fora da vista ou no pé dela
+            T.Eq(360 + 8 * 11, ViewRules.BelowForTop(360, 8, 100, 908, 100000), "onze fileiras adiante");
+            T.Eq(99999, ViewRules.BelowForTop(99990, 8, 100, 908, 100000), "perto do fim: o último item");
+            T.Eq(4, ViewRules.BelowForTop(0, 8, 100, 908, 5), "poucos itens: o último");
+            T.Eq(-1, ViewRules.BelowForTop(0, 8, 100, 908, 0), "lista vazia");
+            T.Eq(7, ViewRules.BelowForTop(7, 0, 100, 908, 10), "grade ainda sem colunas: o próprio item");
+            T.Eq(9, ViewRules.BelowForTop(50, 8, 0, 908, 10), "índice fora da lista: o último");
+            T.Eq(2147483646, ViewRules.BelowForTop(2147483000, 4096, 1, 100000, 2147483647), "a conta não estoura com números enormes");
+        }
+
         public static void View_VisibleRange_RowsOnScreen()
         {
             int f, e;
